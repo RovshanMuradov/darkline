@@ -3385,6 +3385,8 @@ dependencies = [
  "objc2-vision",
  "rayon",
  "rten",
+ "rten-gemm",
+ "rten-onnx",
  "rten-tensor",
  "serde",
  "serde_json",

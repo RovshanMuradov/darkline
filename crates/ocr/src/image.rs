@@ -85,23 +85,136 @@ impl<'a> ImageRef<'a> {
     pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         let fx = (x - 0.5).clamp(0.0, (self.width - 1) as f32);
         let fy = (y - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx.floor() as u32;
-        let y0 = fy.floor() as u32;
+        let x0 = fx as u32;
+        let y0 = fy as u32;
         let x1 = (x0 + 1).min(self.width - 1);
         let y1 = (y0 + 1).min(self.height - 1);
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let p00 = self.rgb(x0, y0);
-        let p10 = self.rgb(x1, y0);
-        let p01 = self.rgb(x0, y1);
-        let p11 = self.rgb(x1, y1);
-        let mut out = [0f32; 3];
-        for c in 0..3 {
-            let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
-            let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
-            out[c] = top * (1.0 - ty) + bot * ty;
+        let itx = 1.0 - tx;
+        let ity = 1.0 - ty;
+        let r0 = y0 as usize * self.stride;
+        let r1 = y1 as usize * self.stride;
+        let ox0 = x0 as usize * 4;
+        let ox1 = x1 as usize * 4;
+        let p00 = &self.data[r0 + ox0..r0 + ox0 + 4];
+        let p10 = &self.data[r0 + ox1..r0 + ox1 + 4];
+        let p01 = &self.data[r1 + ox0..r1 + ox0 + 4];
+        let p11 = &self.data[r1 + ox1..r1 + ox1 + 4];
+        if (p00[3] & p10[3] & p01[3] & p11[3]) == 255 {
+            let w00 = itx * ity;
+            let w10 = tx * ity;
+            let w01 = itx * ty;
+            let w11 = tx * ty;
+            [
+                p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11,
+                p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11,
+                p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11,
+            ]
+        } else {
+            let c00 = self.rgb(x0, y0);
+            let c10 = self.rgb(x1, y0);
+            let c01 = self.rgb(x0, y1);
+            let c11 = self.rgb(x1, y1);
+            let w00 = itx * ity;
+            let w10 = tx * ity;
+            let w01 = itx * ty;
+            let w11 = tx * ty;
+            [
+                c00[0] as f32 * w00 + c10[0] as f32 * w10 + c01[0] as f32 * w01 + c11[0] as f32 * w11,
+                c00[1] as f32 * w00 + c10[1] as f32 * w10 + c01[1] as f32 * w01 + c11[1] as f32 * w11,
+                c00[2] as f32 * w00 + c10[2] as f32 * w10 + c01[2] as f32 * w01 + c11[2] as f32 * w11,
+            ]
         }
-        out
+    }
+
+    /// Fused resize + BGR CHW ImageNet normalization for PP-OCR detection.
+    /// Avoids the intermediate `[u8; 3]` buffer and normalizes in one pass.
+    #[cfg(feature = "paddle")]
+    pub(crate) fn resize_bgr_chw(&self, w: usize, h: usize, parallel: bool) -> Vec<f32> {
+        use rayon::prelude::*;
+        const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+        const STD: [f32; 3] = [0.229, 0.224, 0.225];
+        const SCALE: [f32; 3] = [
+            1.0 / (255.0 * STD[0]),
+            1.0 / (255.0 * STD[1]),
+            1.0 / (255.0 * STD[2]),
+        ];
+        const BIAS: [f32; 3] = [
+            -MEAN[0] / STD[0],
+            -MEAN[1] / STD[1],
+            -MEAN[2] / STD[2],
+        ];
+        let sx = self.width as f32 / w as f32;
+        let sy = self.height as f32 / h as f32;
+        let shrink = sx > 1.0 || sy > 1.0;
+        let plane = w * h;
+        let mut data = vec![0f32; 3 * plane];
+        let (b_plane, rest) = data.split_at_mut(plane);
+        let (g_plane, r_plane) = rest.split_at_mut(plane);
+
+        let fill_row = |oy: usize, b_row: &mut [f32], g_row: &mut [f32], r_row: &mut [f32]| {
+            if shrink {
+                let y0 = (oy as f32 * sy) as u32;
+                let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
+                let dy = y1 - y0;
+                for ox in 0..w {
+                    let x0 = (ox as f32 * sx) as u32;
+                    let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
+                    let mut acc_r = 0u32;
+                    let mut acc_g = 0u32;
+                    let mut acc_b = 0u32;
+                    let x0_off = x0 as usize * 4;
+                    let x1_off = x1 as usize * 4;
+                    for y in y0..y1 {
+                        let base = y as usize * self.stride;
+                        let row = &self.data[base + x0_off..base + x1_off];
+                        for px in row.as_chunks::<4>().0 {
+                            if px[3] == 255 {
+                                acc_r += px[0] as u32;
+                                acc_g += px[1] as u32;
+                                acc_b += px[2] as u32;
+                            } else {
+                                let a = px[3] as u32;
+                                let inv_a = 255 * (255 - a);
+                                acc_r += (px[0] as u32 * a + inv_a) / 255;
+                                acc_g += (px[1] as u32 * a + inv_a) / 255;
+                                acc_b += (px[2] as u32 * a + inv_a) / 255;
+                            }
+                        }
+                    }
+                    let inv_n = 1.0 / ((x1 - x0) * dy) as f32;
+                    b_row[ox] = (acc_b as f32 * inv_n) * SCALE[0] + BIAS[0];
+                    g_row[ox] = (acc_g as f32 * inv_n) * SCALE[1] + BIAS[1];
+                    r_row[ox] = (acc_r as f32 * inv_n) * SCALE[2] + BIAS[2];
+                }
+            } else {
+                let fy = (oy as f32 + 0.5) * sy;
+                for ox in 0..w {
+                    let s = self.sample((ox as f32 + 0.5) * sx, fy);
+                    b_row[ox] = s[2] * SCALE[0] + BIAS[0];
+                    g_row[ox] = s[1] * SCALE[1] + BIAS[1];
+                    r_row[ox] = s[0] * SCALE[2] + BIAS[2];
+                }
+            }
+        };
+
+        if parallel {
+            b_plane
+                .par_chunks_mut(w)
+                .zip(g_plane.par_chunks_mut(w))
+                .zip(r_plane.par_chunks_mut(w))
+                .enumerate()
+                .for_each(|(oy, ((b_row, g_row), r_row))| fill_row(oy, b_row, g_row, r_row));
+        } else {
+            b_plane
+                .chunks_mut(w)
+                .zip(g_plane.chunks_mut(w))
+                .zip(r_plane.chunks_mut(w))
+                .enumerate()
+                .for_each(|(oy, ((b_row, g_row), r_row))| fill_row(oy, b_row, g_row, r_row));
+        }
+        data
     }
 
     /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
@@ -231,6 +344,7 @@ impl GrayImage {
 
     /// Everything that stands out from the paper, at half resolution.
     pub fn marks(&self, px_per_mm: f32) -> Option<Marks> {
+        use rayon::prelude::*;
         let (w, h) = (self.width as usize, self.height as usize);
         if w < 64 || h < 64 || px_per_mm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return None;
@@ -238,44 +352,52 @@ impl GrayImage {
         // Halve the resolution (2x2 mean): halves uncorrelated noise, keeps strokes.
         let (hw, hh) = (w / 2, h / 2);
         let mut half = vec![0u8; hw * hh];
-        for y in 0..hh {
-            let (r0, r1) = (&self.data[2 * y * w..2 * y * w + w], &self.data[(2 * y + 1) * w..(2 * y + 1) * w + w]);
-            for x in 0..hw {
+        half.par_chunks_mut(hw).enumerate().for_each(|(y, out_row)| {
+            let r0 = &self.data[2 * y * w..2 * y * w + w];
+            let r1 = &self.data[(2 * y + 1) * w..(2 * y + 1) * w + w];
+            for (x, v) in out_row.iter_mut().enumerate() {
                 let s = r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32;
-                half[y * hw + x] = (s / 4) as u8;
+                *v = (s / 4) as u8;
             }
-        }
+        });
         // Local background: the mean of each 16x16 block, sampled bilinearly,
         // so smooth shading, vignetting and yellowing drop out.
         const B: usize = 16;
         let (bw, bh) = (hw.div_ceil(B), hh.div_ceil(B));
         let mut bg = vec![0f32; bw * bh];
-        for by in 0..bh {
-            for bx in 0..bw {
-                let (x0, y0, x1, y1) = (bx * B, by * B, ((bx + 1) * B).min(hw), ((by + 1) * B).min(hh));
+        bg.par_chunks_mut(bw).enumerate().for_each(|(by, bg_row)| {
+            let y0 = by * B;
+            let y1 = ((by + 1) * B).min(hh);
+            for (bx, cell) in bg_row.iter_mut().enumerate() {
+                let x0 = bx * B;
+                let x1 = ((bx + 1) * B).min(hw);
                 let mut s = 0u32;
                 for y in y0..y1 {
                     s += half[y * hw + x0..y * hw + x1].iter().map(|&v| v as u32).sum::<u32>();
                 }
-                bg[by * bw + bx] = s as f32 / ((x1 - x0) * (y1 - y0)) as f32;
+                *cell = s as f32 / ((x1 - x0) * (y1 - y0)) as f32;
             }
-        }
-        let bg_at = |x: usize, y: usize| {
-            let fx = ((x as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
-            let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-            let (x0, y0) = (fx as usize, fy as usize);
-            let (x1, y1) = ((x0 + 1).min(bw - 1), (y0 + 1).min(bh - 1));
-            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-            let top = bg[y0 * bw + x0] * (1.0 - tx) + bg[y0 * bw + x1] * tx;
-            let bot = bg[y1 * bw + x0] * (1.0 - tx) + bg[y1 * bw + x1] * tx;
-            top * (1.0 - ty) + bot * ty
-        };
+        });
         let mut diff = vec![0f32; hw * hh];
-        for y in 0..hh {
+        diff.par_chunks_mut(hw).enumerate().for_each(|(y, diff_row)| {
+            let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(bh - 1);
+            let ty = fy - y0 as f32;
+            let ity = 1.0 - ty;
+            let bg0 = &bg[y0 * bw..(y0 + 1) * bw];
+            let bg1 = &bg[y1 * bw..(y1 + 1) * bw];
+            let hrow = &half[y * hw..(y + 1) * hw];
             for x in 0..hw {
-                diff[y * hw + x] = half[y * hw + x] as f32 - bg_at(x, y);
+                let fx = ((x as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(bw - 1);
+                let tx = fx - x0 as f32;
+                let top = bg0[x0] * (1.0 - tx) + bg0[x1] * tx;
+                let bot = bg1[x0] * (1.0 - tx) + bg1[x1] * tx;
+                diff_row[x] = hrow[x] as f32 - (top * ity + bot * ty);
             }
-        }
+        });
         // Noise: median absolute deviation from the background, as a sigma.
         let mut sample: Vec<f32> = diff.iter().step_by(7).map(|d| d.abs()).collect();
         let mid = sample.len() / 2;
@@ -283,7 +405,7 @@ impl GrayImage {
         let sigma = (mad * 1.4826).max(0.5);
         // Ink: 4 sigma from the paper and at least 6 levels.
         let thr = (4.0 * sigma).max(6.0);
-        let ink: Vec<bool> = diff.iter().map(|d| d.abs() > thr).collect();
+        let ink: Vec<bool> = diff.par_iter().map(|d| d.abs() > thr).collect();
         let mm = px_per_mm / 2.0; // half-resolution pixels per mm
         let mut marks = Vec::new();
         let mut seen = vec![false; hw * hh];
