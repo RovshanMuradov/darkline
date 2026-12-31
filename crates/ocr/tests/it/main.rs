@@ -2,6 +2,13 @@
 
 use reader_ocr::{ImageRef, OcrOptions, Quad, RawLine, RawWord, Rect, finish_text_layer};
 
+#[test]
+fn incomplete_images_never_reach_pixel_kernels() {
+    let gray = reader_ocr::GrayImage { width: 64, height: 64, data: vec![0; 128] };
+    assert!(gray.marks(1.0).is_none());
+    assert!(ImageRef::new(&[0; 4], 1, 2, usize::MAX).is_err());
+}
+
 /// The copied text of a page whose lines are at `(x, y)`, 10 px a character and 20 high.
 fn read(lines: &[(f32, f32, &str)]) -> String {
     let pixels = vec![255; 4 * 1000 * 1000];

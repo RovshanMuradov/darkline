@@ -18,14 +18,24 @@ pub struct PixelRect {
     pub height: u32,
 }
 
+// For box sums a <= 255*n and 1 <= n <= 32, (a * ceil(2^32 / n)) >> 32 equals floor(a / n).
+#[cfg(feature = "paddle")]
+const RECIP_LUT: [u64; 33] = {
+    let mut table = [0; 33];
+    let mut n = 1;
+    while n < table.len() {
+        table[n] = (1u64 << 32).div_ceil(n as u64);
+        n += 1;
+    }
+    table
+};
+
 /// Precomputed horizontal sampling plan for zero-`rgb` direct-resize stem execution.
 #[cfg(feature = "paddle")]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResizePlan {
     Down {
         sy: f32,
         x_bounds: Vec<(usize, usize)>,
-        recip_lut: [u64; 33],
     },
     Up {
         sy: f32,
@@ -43,15 +53,11 @@ impl ResizePlan {
         if sx > 1.0 || sy > 1.0 {
             let mut x_bounds = Vec::with_capacity(dst_w);
             for ox in 0..dst_w {
-                let x0 = (ox as f32 * sx) as u32;
+                let x0 = ((ox as f32 * sx) as u32).min(src_w - 1);
                 let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, src_w);
                 x_bounds.push((x0 as usize, x1 as usize));
             }
-            let mut recip_lut = [0u64; 33];
-            for (n, slot) in recip_lut.iter_mut().enumerate().skip(1) {
-                *slot = (1u64 << 32).div_ceil(n as u64);
-            }
-            ResizePlan::Down { sy, x_bounds, recip_lut }
+            ResizePlan::Down { sy, x_bounds }
         } else {
             let mut x0s = Vec::with_capacity(dst_w);
             let mut x1s = Vec::with_capacity(dst_w);
@@ -59,7 +65,7 @@ impl ResizePlan {
             let max_x = (src_w - 1) as f32;
             for ox in 0..dst_w {
                 let fx = ((ox as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x);
-                let x0 = fx.floor() as u32;
+                let x0 = (fx as u32).min(src_w - 1);
                 x0s.push(x0);
                 x1s.push((x0 + 1).min(src_w - 1));
                 txs.push(fx - x0 as f32);
@@ -69,16 +75,24 @@ impl ResizePlan {
     }
 }
 
+fn rgba_row_bytes(width: u32) -> Result<usize, OcrError> {
+    (width as usize).checked_mul(4).ok_or_else(|| OcrError::InvalidImage("row size overflow".into()))
+}
+
 impl<'a> ImageRef<'a> {
     /// `stride` is bytes per row (at least `width * 4`).
     pub fn new(data: &'a [u8], width: u32, height: u32, stride: usize) -> Result<Self, OcrError> {
         if width == 0 || height == 0 {
             return Err(OcrError::InvalidImage("empty image".into()));
         }
-        if stride < width as usize * 4 {
+        let row_bytes = rgba_row_bytes(width)?;
+        if stride < row_bytes {
             return Err(OcrError::InvalidImage(format!("stride {stride} < width*4")));
         }
-        let need = (height as usize - 1) * stride + width as usize * 4;
+        let need = (height as usize - 1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or_else(|| OcrError::InvalidImage("image size overflow".into()))?;
         if data.len() < need {
             return Err(OcrError::InvalidImage(format!("buffer is {} bytes, need {need}", data.len())));
         }
@@ -136,8 +150,8 @@ impl<'a> ImageRef<'a> {
     pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         let fx = (x - 0.5).clamp(0.0, (self.width - 1) as f32);
         let fy = (y - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx as u32;
-        let y0 = fy as u32;
+        let x0 = (fx as u32).min(self.width - 1);
+        let y0 = (fy as u32).min(self.height - 1);
         let x1 = (x0 + 1).min(self.width - 1);
         let y1 = (y0 + 1).min(self.height - 1);
         let tx = fx - x0 as f32;
@@ -170,37 +184,27 @@ impl<'a> ImageRef<'a> {
         ]
     }
 
-    /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing),
-    /// writing into `out` and using `pool` when available. Preserves exact `u8` truncation.
+    /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
     #[cfg(feature = "paddle")]
-    pub(crate) fn resize_rgb_into(
-        &self,
-        w: u32,
-        h: u32,
-        out: &mut Vec<[u8; 3]>,
-        pool: Option<&crate::native::EnginePool>,
-    ) {
+    pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
         let sx = self.width as f32 / w as f32;
         let sy = self.height as f32 / h as f32;
         let nw = w as usize;
         let nh = h as usize;
-        out.resize(nw * nh, [0u8; 3]);
+        let mut out = vec![[0u8; 3]; nw.checked_mul(nh).expect("resize dimensions overflow")];
+        if out.is_empty() {
+            return out;
+        }
 
         if sx > 1.0 || sy > 1.0 {
             let mut x_bounds = Vec::with_capacity(nw);
             for ox in 0..nw {
-                let x0 = (ox as f32 * sx) as u32;
+                let x0 = ((ox as f32 * sx) as u32).min(self.width - 1);
                 let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
                 x_bounds.push((x0 as usize, x1 as usize));
             }
-            // Bit-exact reciprocal table for box area `n` in 1..=32 (for `a <= 255*n`,
-            // `((a as u64 * ceil(2^32 / n)) >> 32) == (a / n)` identically, avoiding hardware `div`).
-            let mut recip_lut = [0u64; 33];
-            for (n, slot) in recip_lut.iter_mut().enumerate().skip(1) {
-                *slot = (1u64 << 32).div_ceil(n as u64);
-            }
-            let do_row = |oy: usize, row: &mut [[u8; 3]]| {
-                let y0 = (oy as f32 * sy) as u32;
+            for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
+                let y0 = ((oy as f32 * sy) as u32).min(self.height - 1);
                 let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
                 let dy = (y1 - y0) as usize;
                 let y0u = y0 as usize;
@@ -232,29 +236,12 @@ impl<'a> ImageRef<'a> {
                     }
                     let n = (x1 - x0) * dy;
                     if n <= 32 {
-                        let r = recip_lut[n];
+                        let r = RECIP_LUT[n];
                         *px = [((a0 as u64 * r) >> 32) as u8, ((a1 as u64 * r) >> 32) as u8, ((a2 as u64 * r) >> 32) as u8];
                     } else {
                         let nu = n as u32;
                         *px = [(a0 / nu) as u8, (a1 / nu) as u8, (a2 / nu) as u8];
                     }
-                }
-            };
-            if let Some(p) = pool {
-                let out_addr = out.as_mut_ptr() as usize;
-                let rows_per_task = (nh / (p.num_threads() * 4)).clamp(1, 16);
-                let tasks = nh.div_ceil(rows_per_task);
-                p.par_for(tasks, |_tid, t| {
-                    let y0 = t * rows_per_task;
-                    let y1 = (y0 + rows_per_task).min(nh);
-                    for oy in y0..y1 {
-                        let row = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut [u8; 3]).add(oy * nw), nw) };
-                        do_row(oy, row);
-                    }
-                });
-            } else {
-                for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
-                    do_row(oy, row);
                 }
             }
         } else {
@@ -262,15 +249,15 @@ impl<'a> ImageRef<'a> {
             let max_x = (self.width - 1) as f32;
             for ox in 0..nw {
                 let fx = ((ox as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x);
-                let x0 = fx.floor() as u32;
+                let x0 = (fx as u32).min(self.width - 1);
                 let x1 = (x0 + 1).min(self.width - 1);
                 let tx = fx - x0 as f32;
                 x_coords.push((x0, x1, tx));
             }
             let max_y = (self.height - 1) as f32;
-            let do_row = |oy: usize, row: &mut [[u8; 3]]| {
+            for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
                 let fy = ((oy as f32 + 0.5) * sy - 0.5).clamp(0.0, max_y);
-                let y0 = fy.floor() as u32;
+                let y0 = (fy as u32).min(self.height - 1);
                 let y1 = (y0 + 1).min(self.height - 1);
                 let ty = fy - y0 as f32;
                 let omt_y = 1.0 - ty;
@@ -289,25 +276,9 @@ impl<'a> ImageRef<'a> {
                     }
                     *px = out_px;
                 }
-            };
-            if let Some(p) = pool {
-                let out_addr = out.as_mut_ptr() as usize;
-                let rows_per_task = (nh / (p.num_threads() * 4)).clamp(1, 16);
-                let tasks = nh.div_ceil(rows_per_task);
-                p.par_for(tasks, |_tid, t| {
-                    let y0 = t * rows_per_task;
-                    let y1 = (y0 + rows_per_task).min(nh);
-                    for oy in y0..y1 {
-                        let row = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut [u8; 3]).add(oy * nw), nw) };
-                        do_row(oy, row);
-                    }
-                });
-            } else {
-                for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
-                    do_row(oy, row);
-                }
             }
         }
+        out
     }
 
     /// Compute resized & ImageNet-BGR-LUT-normalized NHWC row slice `x0_out..x1_out` of row `oy`
@@ -332,8 +303,8 @@ impl<'a> ImageRef<'a> {
         let lut_g = &lut[1];
         let lut_r = &lut[2];
         match plan {
-            ResizePlan::Down { sy, x_bounds, recip_lut } => {
-                let y0 = (oy as f32 * *sy) as u32;
+            ResizePlan::Down { sy, x_bounds } => {
+                let y0 = ((oy as f32 * *sy) as u32).min(self.height - 1);
                 let y1 = (((oy + 1) as f32 * *sy).ceil() as u32).clamp(y0 + 1, self.height);
                 let dy = (y1 - y0) as usize;
                 let y0u = y0 as usize;
@@ -374,7 +345,7 @@ impl<'a> ImageRef<'a> {
                         }
                         let n = (bx1 - bx0) * dy;
                         let (r, g, b) = if n <= 32 {
-                            let rc = recip_lut[n];
+                            let rc = RECIP_LUT[n];
                             (((a0 as u64 * rc) >> 32) as u8, ((a1 as u64 * rc) >> 32) as u8, ((a2 as u64 * rc) >> 32) as u8)
                         } else {
                             let nu = n as u32;
@@ -412,7 +383,7 @@ impl<'a> ImageRef<'a> {
                         }
                         let n = (bx1 - bx0) * dy;
                         let (r, g, b) = if n <= 32 {
-                            let rc = recip_lut[n];
+                            let rc = RECIP_LUT[n];
                             (((a0 as u64 * rc) >> 32) as u8, ((a1 as u64 * rc) >> 32) as u8, ((a2 as u64 * rc) >> 32) as u8)
                         } else {
                             let nu = n as u32;
@@ -428,7 +399,7 @@ impl<'a> ImageRef<'a> {
             ResizePlan::Up { sy, x0s, x1s, txs } => {
                 let max_y = (self.height - 1) as f32;
                 let fy = ((oy as f32 + 0.5) * *sy - 0.5).clamp(0.0, max_y);
-                let y0 = fy.floor() as u32;
+                let y0 = (fy as u32).min(self.height - 1);
                 let y1 = (y0 + 1).min(self.height - 1);
                 let ty = fy - y0 as f32;
                 let r0 = self.row(y0);
@@ -474,14 +445,6 @@ impl<'a> ImageRef<'a> {
                 }
             }
         }
-    }
-
-    /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
-    #[cfg(feature = "paddle")]
-    pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
-        let mut out = Vec::new();
-        self.resize_rgb_into(w, h, &mut out, None);
-        out
     }
 
     pub fn to_owned(&self) -> OwnedImage {
@@ -546,12 +509,15 @@ pub struct OwnedImage {
 
 impl OwnedImage {
     pub fn new(data: Vec<u8>, width: u32, height: u32) -> Result<Self, OcrError> {
-        ImageRef::new(&data, width, height, width as usize * 4)?;
+        ImageRef::new(&data, width, height, rgba_row_bytes(width)?)?;
         Ok(OwnedImage { data, width, height })
     }
 
+    /// Panics if the public fields no longer describe a valid RGBA image.
     pub fn as_ref(&self) -> ImageRef<'_> {
-        ImageRef { data: &self.data, width: self.width, height: self.height, stride: self.width as usize * 4 }
+        rgba_row_bytes(self.width)
+            .and_then(|stride| ImageRef::new(&self.data, self.width, self.height, stride))
+            .expect("invalid OwnedImage")
     }
 
     /// Rotate clockwise by `quarter_turns` * 90 degrees.
@@ -588,6 +554,10 @@ pub struct GrayImage {
 }
 
 impl GrayImage {
+    pub(crate) fn valid_dimensions(&self) -> bool {
+        self.width != 0 && self.height != 0 && u64::from(self.width) * u64::from(self.height) <= self.data.len() as u64
+    }
+
     /// Whether the image is blank paper, so a recogniser has nothing to read.
     ///
     /// Conservative by design: anything that could be text keeps the image
@@ -612,7 +582,7 @@ impl GrayImage {
 
     fn marks_inner(&self, px_per_mm: f32, early_exit: bool) -> Option<Marks> {
         let (w, h) = (self.width as usize, self.height as usize);
-        if w < 64 || h < 64 || px_per_mm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        if w < 64 || h < 64 || !self.valid_dimensions() || px_per_mm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
         // Halve the resolution (2x2 mean) fused per 16-row strip with 16x16 local background mean
@@ -700,7 +670,7 @@ impl GrayImage {
         let mut txs = Vec::with_capacity(hw);
         for x in 0..hw {
             let fx = ((x as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
-            let x0 = fx as usize;
+            let x0 = (fx as usize).min(bw - 1);
             let x1 = (x0 + 1).min(bw - 1);
             let tx = fx - x0 as f32;
             x0s.push(x0 as u32);
@@ -708,6 +678,16 @@ impl GrayImage {
             txs.push(tx);
         }
         let mut diff = vec![0f32; total];
+        let diff_row = |y: usize, drow: &mut [f32]| {
+            let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
+            let y0 = (fy as usize).min(bh - 1);
+            let y1 = (y0 + 1).min(bh - 1);
+            let ty = fy - y0 as f32;
+            let bg0 = &bg[y0 * bw..(y0 + 1) * bw];
+            let bg1 = &bg[y1 * bw..(y1 + 1) * bw];
+            let hrow = &half[y * hw..(y + 1) * hw];
+            crate::simd_img::marks_diff_row(hrow, bg0, bg1, &x0s, &x1s, &txs, ty, drow);
+        };
         #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
         if let Some(pool) = par_pool.as_deref() {
             let diff_addr = diff.as_mut_ptr() as usize;
@@ -717,41 +697,18 @@ impl GrayImage {
                 let ry0 = ti * rows_per_task;
                 let ry1 = (ry0 + rows_per_task).min(hh);
                 for y in ry0..ry1 {
-                    let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-                    let y0 = fy as usize;
-                    let y1 = (y0 + 1).min(bh - 1);
-                    let ty = fy - y0 as f32;
-                    let bg0 = &bg[y0 * bw..(y0 + 1) * bw];
-                    let bg1 = &bg[y1 * bw..(y1 + 1) * bw];
-                    let hrow = &half[y * hw..(y + 1) * hw];
                     let drow = unsafe { std::slice::from_raw_parts_mut((diff_addr as *mut f32).add(y * hw), hw) };
-                    crate::simd_img::marks_diff_row(hrow, bg0, bg1, &x0s, &x1s, &txs, ty, drow);
+                    diff_row(y, drow);
                 }
             });
         } else {
-            for y in 0..hh {
-                let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-                let y0 = fy as usize;
-                let y1 = (y0 + 1).min(bh - 1);
-                let ty = fy - y0 as f32;
-                let bg0 = &bg[y0 * bw..(y0 + 1) * bw];
-                let bg1 = &bg[y1 * bw..(y1 + 1) * bw];
-                let hrow = &half[y * hw..(y + 1) * hw];
-                let drow = &mut diff[y * hw..(y + 1) * hw];
-                crate::simd_img::marks_diff_row(hrow, bg0, bg1, &x0s, &x1s, &txs, ty, drow);
+            for (y, row) in diff.chunks_exact_mut(hw).enumerate() {
+                diff_row(y, row);
             }
         }
         #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))]
-        for y in 0..hh {
-            let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-            let y0 = fy as usize;
-            let y1 = (y0 + 1).min(bh - 1);
-            let ty = fy - y0 as f32;
-            let bg0 = &bg[y0 * bw..(y0 + 1) * bw];
-            let bg1 = &bg[y1 * bw..(y1 + 1) * bw];
-            let hrow = &half[y * hw..(y + 1) * hw];
-            let drow = &mut diff[y * hw..(y + 1) * hw];
-            crate::simd_img::marks_diff_row(hrow, bg0, bg1, &x0s, &x1s, &txs, ty, drow);
+        for (y, row) in diff.chunks_exact_mut(hw).enumerate() {
+            diff_row(y, row);
         }
         // Noise: median absolute deviation from the background, as a sigma.
         let mut sample: Vec<f32> = diff.iter().step_by(7).map(|d| d.abs()).collect();
@@ -765,12 +722,11 @@ impl GrayImage {
         if let Some(pool) = par_pool.as_deref() {
             let chunk = (total / (pool.num_threads() * 2)).max(16_384).div_ceil(16) * 16;
             let n_chunks = total.div_ceil(chunk);
-            let d_addr = diff.as_ptr() as usize;
             let i_addr = ink.as_mut_ptr() as usize;
             pool.try_par_for(n_chunks, |_tid, ci| {
                 let start = ci * chunk;
                 let len = (total - start).min(chunk);
-                let d_slice = unsafe { std::slice::from_raw_parts((d_addr as *const f32).add(start), len) };
+                let d_slice = &diff[start..start + len];
                 let i_slice = unsafe { std::slice::from_raw_parts_mut((i_addr as *mut u8).add(start), len) };
                 crate::simd_img::abs_gt_mask_f32(d_slice, thr, i_slice);
             });
@@ -918,14 +874,20 @@ impl Marks {
     /// left out: dust and specks under 0.8 mm, and lone marks fainter than 5%
     /// (under 1.2 mm: 8%), which on scans are paper stains.
     pub fn could_be_text(&self) -> bool {
-        let inner: Vec<&Mark> = self.marks.iter().filter(|m| !m.in_margin).collect();
-        if inner.len() >= 24 || inner.iter().any(|m| m.size() >= 25.0) {
-            return true;
+        let mut glyphs = Vec::new();
+        for (i, m) in self.marks.iter().filter(|m| !m.in_margin).enumerate() {
+            let size = m.size();
+            if i + 1 >= 24
+                || size >= 25.0
+                || (size >= 0.8 && m.contrast >= 20.0)
+                || (size >= 1.2 && m.contrast >= 12.0)
+            {
+                return true;
+            }
+            if size >= 0.6 && m.contrast >= 8.0 {
+                glyphs.push(m);
+            }
         }
-        if inner.iter().any(|m| (m.size() >= 0.8 && m.contrast >= 20.0) || (m.size() >= 1.2 && m.contrast >= 12.0)) {
-            return true;
-        }
-        let glyphs: Vec<&&Mark> = inner.iter().filter(|m| m.size() >= 0.6 && m.contrast >= 8.0).collect();
         for (i, a) in glyphs.iter().enumerate() {
             for b in &glyphs[i + 1..] {
                 let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
@@ -951,8 +913,8 @@ impl GrayImage {
     pub fn sample(&self, x: f32, y: f32) -> f32 {
         let fx = (x - 0.5).clamp(0.0, (self.width - 1) as f32);
         let fy = (y - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx.floor() as u32;
-        let y0 = fy.floor() as u32;
+        let x0 = (fx as u32).min(self.width - 1);
+        let y0 = (fy as u32).min(self.height - 1);
         let x1 = (x0 + 1).min(self.width - 1);
         let y1 = (y0 + 1).min(self.height - 1);
         let tx = fx - x0 as f32;

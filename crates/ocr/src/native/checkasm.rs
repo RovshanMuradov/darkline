@@ -942,7 +942,7 @@ fn checkasm_image_kernels_bit_exact_and_canaries() {
         }
     }
 
-    // Exhaustive bit-exact proof of reciprocal division used in `resize_rgb_into` for all n in 1..=32.
+    // Exhaustive bit-exact proof of reciprocal division used in `resize_rgb` for all n in 1..=32.
     for n in 1usize..=32 {
         let r = (1u64 << 32).div_ceil(n as u64);
         for a in 0..=(255 * n) {
@@ -1648,7 +1648,8 @@ fn checkasm_stem_ffn_dual_ct_canaries() {
             let mut ref_bgr = vec![0.0f32; w * 3];
             let mut got_bgr = CanaryF32::new(w * 3, 1);
             bilinear_opaque_bgr_nhwc_row_scalar(&row0, &row1, &x0s, &x1s, &txs, 0.37, &lut, &mut ref_bgr);
-            bilinear_opaque_bgr_nhwc_row(&row0, &row1, &x0s, &x1s, &txs, 0.37, &lut, got_bgr.payload_mut());
+            row1.insert(0, 0);
+            bilinear_opaque_bgr_nhwc_row(&row0, &row1[1..], &x0s, &x1s, &txs, 0.37, &lut, got_bgr.payload_mut());
             got_bgr.check_canaries(&format!("bilinear_bgr w={w}"));
             for (i, &rv) in ref_bgr.iter().enumerate() {
                 assert_eq!(got_bgr.payload()[i].to_bits(), rv.to_bits(), "bilinear_bgr bit-exact w={w} i={i}");

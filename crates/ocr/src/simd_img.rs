@@ -82,10 +82,7 @@ unsafe fn abs_gt_mask_f32_avx2(diff: &[f32], thr: f32, out: &mut [u8]) {
         unsafe { _mm_storel_epi64(dp.add(i) as *mut __m128i, _mm_unpacklo_epi32(lo, hi)) };
         i += 8;
     }
-    while i < n {
-        out[i] = u8::from(diff[i].abs() > thr);
-        i += 1;
-    }
+    abs_gt_mask_f32_scalar(&diff[i..], thr, &mut out[i..]);
 }
 
 /// Find the first index `i >= start` with `mask[i] != 0` (or `mask.len()`).
@@ -130,13 +127,7 @@ unsafe fn find_next_nonzero_u8_avx2(mask: &[u8], mut i: usize) -> usize {
         }
         i += 32;
     }
-    while i < n {
-        if mask[i] != 0 {
-            return i;
-        }
-        i += 1;
-    }
-    n
+    find_next_nonzero_u8_scalar(mask, i)
 }
 
 /// Bit-exact `GrayImage::marks` background subtraction row:
@@ -373,9 +364,9 @@ unsafe fn sample_gray_row_interior_avx2(
         let g1 = unsafe { _mm256_loadu_si256(pair1.as_ptr() as *const __m256i) };
 
         let p00 = _mm256_cvtepi32_ps(_mm256_and_si256(g0, mask_ff));
-        let p10 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(g0, 8), mask_ff));
+        let p10 = _mm256_cvtepi32_ps(_mm256_srli_epi32(g0, 8));
         let p01 = _mm256_cvtepi32_ps(_mm256_and_si256(g1, mask_ff));
-        let p11 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(g1, 8), mask_ff));
+        let p11 = _mm256_cvtepi32_ps(_mm256_srli_epi32(g1, 8));
 
         let top = _mm256_add_ps(_mm256_mul_ps(p00, inv_tx), _mm256_mul_ps(p10, tx));
         let bot = _mm256_add_ps(_mm256_mul_ps(p01, inv_tx), _mm256_mul_ps(p11, tx));
@@ -435,11 +426,11 @@ unsafe fn count_ink_row_avx2(row: &[u8], thr: u8, ink_dark: bool) -> usize {
     while i + 32 <= n {
         let v = _mm256_xor_si256(unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) }, bias);
         let gt_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v, v_thr_s)) as u32;
-        let bits = if ink_dark { !gt_mask } else { gt_mask };
-        total += bits.count_ones() as usize;
+        total += gt_mask.count_ones() as usize;
         i += 32;
     }
-    total + count_ink_row_scalar(&row[i..], thr, ink_dark)
+    total += count_ink_row_scalar(&row[i..], thr, false);
+    if ink_dark { n - total } else { total }
 }
 
 /// Bit-exact column-ink OR accumulation: sets `dst[x] |= 1` wherever `row[x]` is ink.
@@ -614,16 +605,8 @@ unsafe fn rgba_row_is_opaque_avx2(rgba: &[u8], pixels: usize) -> bool {
         acc = _mm256_and_si256(acc, v);
         i += 8;
     }
-    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(acc, alpha_mask), alpha_mask)) != -1i32 {
-        return false;
-    }
-    while i < pixels {
-        if unsafe { *ptr.add(i * 4 + 3) } != 255 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    _mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, alpha_mask)) == -1
+        && rgba_row_is_opaque_scalar(&rgba[i * 4..], pixels - i)
 }
 
 /// Vertically sum `rows` (`1..=8` opaque RGBA8 slices of `pixels` pixels each) into `out[x] = [sum_r, sum_g, sum_b, sum_a]`.
@@ -727,7 +710,7 @@ pub(crate) fn bilinear_opaque_bgr_nhwc_row(
     out_bgr: &mut [f32],
 ) {
     let n = x0s.len();
-    debug_assert!(x1s.len() >= n && txs.len() >= n && out_bgr.len() >= n * 3);
+    assert!(x1s.len() >= n && txs.len() >= n && out_bgr.len() / 3 >= n);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 (non-FMA!) verified at runtime; indices are guaranteed in-bounds by `ResizePlan`.
@@ -812,10 +795,10 @@ unsafe fn bilinear_opaque_bgr_nhwc_row_avx2(
             let i0 = x0s[i + l] as usize;
             let i1 = x1s[i + l] as usize;
             unsafe {
-                a00[l] = *p0.add(i0);
-                a10[l] = *p0.add(i1);
-                a01[l] = *p1.add(i0);
-                a11[l] = *p1.add(i1);
+                a00[l] = p0.add(i0).read_unaligned();
+                a10[l] = p0.add(i1).read_unaligned();
+                a01[l] = p1.add(i0).read_unaligned();
+                a11[l] = p1.add(i1).read_unaligned();
             }
         }
         let g00 = unsafe { _mm256_loadu_si256(a00.as_ptr() as *const __m256i) };

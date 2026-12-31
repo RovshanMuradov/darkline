@@ -52,6 +52,7 @@ struct SnapScratch {
 /// Turn engine lines into finished lines: drop low-confidence words and
 /// junk, snap boxes to ink, compute text, ranges and direction.
 pub(crate) fn finish_lines(raw: Vec<RawLine>, gray: Option<&GrayImage>, min_conf: f32) -> Vec<Line> {
+    let gray = gray.filter(|g| g.valid_dimensions());
     #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
     if raw.len() > 4
         && let Some(pool) = crate::native::pool::active_pool()
@@ -80,12 +81,13 @@ fn finish_lines_par(
 
     let raw_addr = raw_slots.as_mut_ptr() as usize;
     let out_addr = out_slots.as_mut_ptr() as usize;
-    let sc_ptrs: Vec<usize> = scratches.iter_mut().map(|s| s as *mut SnapScratch as usize).collect();
+    let sc_addr = scratches.as_mut_ptr() as usize;
 
     pool.try_par_for(n, |tid, i| {
         // SAFETY: `i` is unique per task in `0..n`, and `tid` is unique per concurrent thread in `0..nt`.
         let line = unsafe { (*(raw_addr as *mut Option<RawLine>).add(i)).take().unwrap() };
-        let scratch = unsafe { &mut *(sc_ptrs[tid] as *mut SnapScratch) };
+        // SAFETY: scratches stays allocated until the pool joins, with one exclusive slot per tid.
+        let scratch = unsafe { &mut *(sc_addr as *mut SnapScratch).add(tid) };
         let finished = finish_line(line, gray, min_conf, scratch);
         unsafe { *(out_addr as *mut Option<Line>).add(i) = finished };
     });
@@ -312,8 +314,11 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     }
     let max_ix = gray.width as f32 - 1.501;
     let max_iy = gray.height as f32 - 1.501;
-    let interior = gray.width >= 2
-        && gray.height >= 2
+    // AVX2 uses signed 32-bit offsets. Keep f32 interpolation error well below
+    // the spare pixel at the far edge; larger images use clamped sampling.
+    let interior = gray.data.len() <= i32::MAX as usize
+        && (2..=1 << 20).contains(&gray.width)
+        && (2..=1 << 20).contains(&gray.height)
         && ext.0.iter().all(|p| p.x >= 0.501 && p.x <= max_ix && p.y >= 0.501 && p.y <= max_iy);
 
     // Threshold on the core band only, so neighbouring lines do not skew it.
@@ -323,7 +328,7 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     let mut h1 = [0u32; 256];
     let mut h2 = [0u32; 256];
     let mut h3 = [0u32; 256];
-    let mut total = 0u32;
+    let total = ((core1 - core0) * cw) as u32;
     for y in 0..ch {
         let t = (y as f32 + 0.5) * inv_ch;
         let row = &mut sc.crop[y * cw..(y + 1) * cw];
@@ -362,19 +367,15 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
                 }
             }
         }
-        if in_core {
-            total += cw as u32;
-        }
     }
-    let mut hist = [0u32; 256];
     for i in 0..256 {
-        hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
+        h0[i] += h1[i] + h2[i] + h3[i];
     }
-    let (thr, sep) = otsu(&hist, total);
+    let (thr, sep) = otsu(&h0, total);
     if sep < 40.0 {
         return None;
     }
-    let dark: u32 = hist[..=thr as usize].iter().sum();
+    let dark: u32 = h0[..=thr as usize].iter().sum();
     let ink_dark = dark * 2 <= total;
 
     // Rows: grow from the core band while rows keep some ink.
@@ -404,6 +405,12 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
         bot = core1 - 1;
     }
     let bot = bot + 1;
+    let t0 = top as f32 / ch as f32 * (1.0 + 2.0 * pad_t) - pad_t;
+    let t1 = bot as f32 / ch as f32 * (1.0 + 2.0 * pad_t) - pad_t;
+    let adjusted = q.sub(0.0, 1.0, t0, t1);
+    if cjk {
+        return Some(adjusted);
+    }
 
     // Columns within those rows (branchless AVX2 OR).
     sc.col_ink.clear();
@@ -426,7 +433,7 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
             }
         }
     }
-    if !cjk && !sc.segs.is_empty() {
+    if !sc.segs.is_empty() {
         let tol = 0.15 * height;
         let n_segs = sc.segs.len();
         sc.owner.clear();
@@ -439,10 +446,7 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
                 let (a, b) = (a as f32, b as f32);
                 let ov = (b.min(c1) - a.max(c0)).max(0.0);
                 if ov > 0.5 * (b - a) {
-                    if sc.owner[si].is_some() && sc.owner[si] != Some(wi) {
-                        sc.shared[si] = true;
-                    }
-                    sc.owner[si] = Some(wi);
+                    sc.shared[si] |= sc.owner[si].replace(wi).is_some();
                 }
             }
         }
@@ -491,7 +495,5 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
             w.s1 = to_s(n1);
         }
     }
-    let t0 = top as f32 / ch as f32 * (1.0 + 2.0 * pad_t) - pad_t;
-    let t1 = bot as f32 / ch as f32 * (1.0 + 2.0 * pad_t) - pad_t;
-    Some(q.sub(0.0, 1.0, t0, t1))
+    Some(adjusted)
 }
