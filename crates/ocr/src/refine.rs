@@ -34,11 +34,63 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric()
 }
 
+/// Reusable scratch buffers for `snap_to_ink`, avoiding per-line heap churn.
+#[derive(Default)]
+struct SnapScratch {
+    crop: Vec<u8>,
+    top_x: Vec<f32>,
+    top_y: Vec<f32>,
+    dx: Vec<f32>,
+    dy: Vec<f32>,
+    row_ink: Vec<usize>,
+    col_ink: Vec<u8>,
+    segs: Vec<(usize, usize)>,
+    owner: Vec<Option<usize>>,
+    shared: Vec<bool>,
+}
+
 /// Turn engine lines into finished lines: drop low-confidence words and
 /// junk, snap boxes to ink, compute text, ranges and direction.
 pub(crate) fn finish_lines(raw: Vec<RawLine>, gray: Option<&GrayImage>, min_conf: f32) -> Vec<Line> {
-    use rayon::prelude::*;
-    raw.into_par_iter().filter_map(|l| finish_line(l, gray, min_conf)).collect()
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    if raw.len() > 4
+        && let Some(pool) = crate::native::pool::active_pool()
+        && pool.num_threads() > 1
+    {
+        return finish_lines_par(&pool, raw, gray, min_conf);
+    }
+    let mut scratch = SnapScratch::default();
+    raw.into_iter().filter_map(|l| finish_line(l, gray, min_conf, &mut scratch)).collect()
+}
+
+/// Parallel `finish_lines` running on the shared physical-core `EnginePool` (zero rayon threads,
+/// respects `PaddleEngine`'s configured thread cap, and preserves exact input line order).
+#[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+fn finish_lines_par(
+    pool: &crate::native::EnginePool,
+    raw: Vec<RawLine>,
+    gray: Option<&GrayImage>,
+    min_conf: f32,
+) -> Vec<Line> {
+    let n = raw.len();
+    let nt = pool.num_threads();
+    let mut raw_slots: Vec<Option<RawLine>> = raw.into_iter().map(Some).collect();
+    let mut out_slots: Vec<Option<Line>> = (0..n).map(|_| None).collect();
+    let mut scratches: Vec<SnapScratch> = (0..nt).map(|_| SnapScratch::default()).collect();
+
+    let raw_addr = raw_slots.as_mut_ptr() as usize;
+    let out_addr = out_slots.as_mut_ptr() as usize;
+    let sc_ptrs: Vec<usize> = scratches.iter_mut().map(|s| s as *mut SnapScratch as usize).collect();
+
+    pool.try_par_for(n, |tid, i| {
+        // SAFETY: `i` is unique per task in `0..n`, and `tid` is unique per concurrent thread in `0..nt`.
+        let line = unsafe { (*(raw_addr as *mut Option<RawLine>).add(i)).take().unwrap() };
+        let scratch = unsafe { &mut *(sc_ptrs[tid] as *mut SnapScratch) };
+        let finished = finish_line(line, gray, min_conf, scratch);
+        unsafe { *(out_addr as *mut Option<Line>).add(i) = finished };
+    });
+
+    out_slots.into_iter().flatten().collect()
 }
 
 fn is_axis_aligned(q: &Quad) -> bool {
@@ -108,7 +160,7 @@ fn orient_line(raw: &mut RawLine) {
     raw.quad = new;
 }
 
-fn finish_line(mut raw: RawLine, gray: Option<&GrayImage>, min_conf: f32) -> Option<Line> {
+fn finish_line(mut raw: RawLine, gray: Option<&GrayImage>, min_conf: f32, scratch: &mut SnapScratch) -> Option<Line> {
     if raw.quad.length() < 1.0 || raw.quad.thickness() < 1.0 {
         return None;
     }
@@ -166,9 +218,10 @@ fn finish_line(mut raw: RawLine, gray: Option<&GrayImage>, min_conf: f32) -> Opt
     });
     let mut quad = raw.quad;
     if let (Some(gray), true) = (gray, direction != Direction::Ttb && !curved)
-        && let Some(q) = snap_to_ink(gray, &raw.quad, &mut words, cjk > 0) {
-            quad = q;
-        }
+        && let Some(q) = snap_to_ink(gray, &raw.quad, &mut words, cjk > 0, scratch)
+    {
+        quad = q;
+    }
 
     // Build the text and ranges.
     let mut text = String::new();
@@ -229,7 +282,7 @@ fn otsu(hist: &[u32; 256], total: u32) -> (u8, f32) {
 
 /// Snap the line and its words to the glyphs. Returns the adjusted line quad
 /// (words' s0/s1 are updated in place, relative to it).
-fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool) -> Option<Quad> {
+fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc: &mut SnapScratch) -> Option<Quad> {
     let len = q.length();
     let thick = q.thickness();
     if thick < 6.0 || len < 4.0 {
@@ -241,26 +294,81 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool) ->
     let ext = q.sub(-pad_s, 1.0 + pad_s, -pad_t, 1.0 + pad_t);
     let cw = (ext.length().round() as usize).clamp(4, 6000);
     let ch = (ext.thickness().round() as usize).clamp(4, 600);
-    let mut crop = vec![0u8; cw * ch];
-    let mut hist = [0u32; 256];
-    for y in 0..ch {
-        let t = (y as f32 + 0.5) / ch as f32;
-        for x in 0..cw {
-            let s = (x as f32 + 0.5) / cw as f32;
-            let p = ext.at(s, t);
-            let v = gray.sample(p.x, p.y).round().clamp(0.0, 255.0) as u8;
-            crop[y * cw + x] = v;
-        }
+    sc.crop.resize(cw * ch, 0);
+    sc.top_x.resize(cw, 0.0);
+    sc.top_y.resize(cw, 0.0);
+    sc.dx.resize(cw, 0.0);
+    sc.dy.resize(cw, 0.0);
+    let inv_cw = 1.0 / cw as f32;
+    let inv_ch = 1.0 / ch as f32;
+    for x in 0..cw {
+        let s = (x as f32 + 0.5) * inv_cw;
+        let top = ext.0[0].lerp(ext.0[1], s);
+        let bot = ext.0[3].lerp(ext.0[2], s);
+        sc.top_x[x] = top.x;
+        sc.top_y[x] = top.y;
+        sc.dx[x] = bot.x - top.x;
+        sc.dy[x] = bot.y - top.y;
     }
+    let max_ix = gray.width as f32 - 1.501;
+    let max_iy = gray.height as f32 - 1.501;
+    let interior = gray.width >= 2
+        && gray.height >= 2
+        && ext.0.iter().all(|p| p.x >= 0.501 && p.x <= max_ix && p.y >= 0.501 && p.y <= max_iy);
+
     // Threshold on the core band only, so neighbouring lines do not skew it.
     let core0 = (ch as f32 * pad_t / (1.0 + 2.0 * pad_t)) as usize;
     let core1 = ch - core0;
-    let mut total = 0;
-    for y in core0..core1 {
-        for x in 0..cw {
-            hist[crop[y * cw + x] as usize] += 1;
-            total += 1;
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    let mut total = 0u32;
+    for y in 0..ch {
+        let t = (y as f32 + 0.5) * inv_ch;
+        let row = &mut sc.crop[y * cw..(y + 1) * cw];
+        let in_core = y >= core0 && y < core1;
+        if interior {
+            crate::simd_img::sample_gray_row_interior(
+                &gray.data,
+                gray.width as usize,
+                &sc.top_x,
+                &sc.top_y,
+                &sc.dx,
+                &sc.dy,
+                t,
+                row,
+            );
+            if in_core {
+                let (chunks, rem) = row.as_chunks::<4>();
+                for &[a, b, c, d] in chunks {
+                    h0[a as usize] += 1;
+                    h1[b as usize] += 1;
+                    h2[c as usize] += 1;
+                    h3[d as usize] += 1;
+                }
+                for &v in rem {
+                    h0[v as usize] += 1;
+                }
+            }
+        } else {
+            for (x, out) in row.iter_mut().enumerate().take(cw) {
+                let px = sc.top_x[x] + sc.dx[x] * t;
+                let py = sc.top_y[x] + sc.dy[x] * t;
+                let v = gray.sample(px, py).round().clamp(0.0, 255.0) as u8;
+                *out = v;
+                if in_core {
+                    h0[v as usize] += 1;
+                }
+            }
         }
+        if in_core {
+            total += cw as u32;
+        }
+    }
+    let mut hist = [0u32; 256];
+    for i in 0..256 {
+        hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
     }
     let (thr, sep) = otsu(&hist, total);
     if sep < 40.0 {
@@ -268,21 +376,24 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool) ->
     }
     let dark: u32 = hist[..=thr as usize].iter().sum();
     let ink_dark = dark * 2 <= total;
-    let ink = |v: u8| if ink_dark { v <= thr } else { v > thr };
 
     // Rows: grow from the core band while rows keep some ink.
-    let row_ink: Vec<usize> = (0..ch).map(|y| (0..cw).filter(|&x| ink(crop[y * cw + x])).count()).collect();
-    let max_row = *row_ink[core0..core1].iter().max().unwrap_or(&0);
+    sc.row_ink.clear();
+    sc.row_ink.reserve(ch);
+    for y in 0..ch {
+        sc.row_ink.push(crate::simd_img::count_ink_row(&sc.crop[y * cw..(y + 1) * cw], thr, ink_dark));
+    }
+    let max_row = *sc.row_ink[core0..core1].iter().max().unwrap_or(&0);
     if max_row == 0 {
         return None;
     }
     let min_row = (max_row / 40).max(1);
-    let core_rows: Vec<usize> = (core0..core1).filter(|&y| row_ink[y] >= min_row).collect();
-    let (mut top, mut bot) = (*core_rows.first()?, *core_rows.last()?);
-    while top > 0 && row_ink[top - 1] >= min_row {
+    let mut top = (core0..core1).find(|&y| sc.row_ink[y] >= min_row)?;
+    let mut bot = (core0..core1).rev().find(|&y| sc.row_ink[y] >= min_row)?;
+    while top > 0 && sc.row_ink[top - 1] >= min_row {
         top -= 1;
     }
-    while bot + 1 < ch && row_ink[bot + 1] >= min_row {
+    while bot + 1 < ch && sc.row_ink[bot + 1] >= min_row {
         bot += 1;
     }
     // A run that reaches the crop edge is probably a neighbouring line; stop at the core.
@@ -294,64 +405,79 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool) ->
     }
     let bot = bot + 1;
 
-    // Columns within those rows.
-    let col_ink: Vec<bool> = (0..cw).map(|x| (top..bot).any(|y| ink(crop[y * cw + x]))).collect();
+    // Columns within those rows (branchless AVX2 OR).
+    sc.col_ink.clear();
+    sc.col_ink.resize(cw, 0);
+    for y in top..bot {
+        crate::simd_img::or_ink_row(&sc.crop[y * cw..(y + 1) * cw], thr, ink_dark, &mut sc.col_ink);
+    }
     let to_col = |s: f32| ((s + pad_s) / (1.0 + 2.0 * pad_s) * cw as f32).clamp(0.0, cw as f32);
     let to_s = |c: f32| c / cw as f32 * (1.0 + 2.0 * pad_s) - pad_s;
     let height = (bot - top) as f32;
 
     // Ink segments: runs of ink columns, merging gaps narrower than a letter gap.
     let gap = (0.2 * height).max(2.0) as usize;
-    let mut segs: Vec<(usize, usize)> = Vec::new();
-    for (x, &inked) in col_ink.iter().enumerate() {
-        if inked {
-            match segs.last_mut() {
+    sc.segs.clear();
+    for (x, &inked) in sc.col_ink.iter().enumerate() {
+        if inked != 0 {
+            match sc.segs.last_mut() {
                 Some(s) if x - s.1 <= gap => s.1 = x + 1,
-                _ => segs.push((x, x + 1)),
+                _ => sc.segs.push((x, x + 1)),
             }
         }
     }
-    if !cjk && !segs.is_empty() {
+    if !cjk && !sc.segs.is_empty() {
         let tol = 0.15 * height;
-        let mut owner: Vec<Option<usize>> = vec![None; segs.len()];
-        let mut shared = vec![false; segs.len()];
+        let n_segs = sc.segs.len();
+        sc.owner.clear();
+        sc.owner.resize(n_segs, None);
+        sc.shared.clear();
+        sc.shared.resize(n_segs, false);
         for (wi, w) in words.iter().enumerate() {
             let (c0, c1) = (to_col(w.s0) - tol, to_col(w.s1) + tol);
-            for (si, &(a, b)) in segs.iter().enumerate() {
+            for (si, &(a, b)) in sc.segs.iter().enumerate() {
                 let (a, b) = (a as f32, b as f32);
                 let ov = (b.min(c1) - a.max(c0)).max(0.0);
                 if ov > 0.5 * (b - a) {
-                    if owner[si].is_some() && owner[si] != Some(wi) {
-                        shared[si] = true;
+                    if sc.owner[si].is_some() && sc.owner[si] != Some(wi) {
+                        sc.shared[si] = true;
                     }
-                    owner[si] = Some(wi);
+                    sc.owner[si] = Some(wi);
                 }
             }
         }
         let mut prev_end = 0f32;
         for (wi, w) in words.iter_mut().enumerate() {
             let (c0, c1) = (to_col(w.s0), to_col(w.s1));
-            let mine: Vec<usize> = (0..segs.len()).filter(|&si| owner[si] == Some(wi) || (shared[si] && {
-                let (a, b) = (segs[si].0 as f32, segs[si].1 as f32);
-                (b.min(c1) - a.max(c0)) > 0.0
-            })).collect();
-            if mine.is_empty() {
-                continue;
+            let mut first_seg: Option<usize> = None;
+            let mut last_seg: usize = 0;
+            for si in 0..n_segs {
+                let owned = sc.owner[si] == Some(wi)
+                    || (sc.shared[si] && ((sc.segs[si].1 as f32).min(c1) - (sc.segs[si].0 as f32).max(c0)) > 0.0);
+                if owned {
+                    if first_seg.is_none() {
+                        first_seg = Some(si);
+                    }
+                    last_seg = si;
+                }
             }
-            let mut n0 = segs[mine[0]].0 as f32;
-            let mut n1 = segs[*mine.last().unwrap()].1 as f32;
+            let Some(first_seg) = first_seg else {
+                continue;
+            };
+            let mut n0 = sc.segs[first_seg].0 as f32;
+            let mut n1 = sc.segs[last_seg].1 as f32;
             // On a segment shared with a neighbour, keep the engine's boundary,
             // pulled in to the nearest ink.
-            if shared[mine[0]] {
+            if sc.shared[first_seg] {
                 let mut x = c0.max(n0) as usize;
-                while x < cw && !col_ink[x] {
+                while x < cw && sc.col_ink[x] == 0 {
                     x += 1;
                 }
                 n0 = x as f32;
             }
-            if shared[*mine.last().unwrap()] {
+            if sc.shared[last_seg] {
                 let mut x = (c1.min(n1) as usize).min(cw);
-                while x > 0 && !col_ink[x - 1] {
+                while x > 0 && sc.col_ink[x - 1] == 0 {
                     x -= 1;
                 }
                 n1 = x as f32;

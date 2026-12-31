@@ -22,7 +22,11 @@ mod hash;
 mod image;
 mod layout;
 mod refine;
+mod simd_img;
 mod types;
+
+#[cfg(feature = "paddle")]
+pub(crate) mod native;
 
 #[cfg(feature = "paddle")]
 pub mod paddle;
