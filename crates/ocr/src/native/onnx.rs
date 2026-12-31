@@ -61,7 +61,6 @@ pub(crate) enum TensorData {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Tensor {
-    pub name: String,
     pub dims: Vec<usize>,
     pub data: TensorData,
 }
@@ -150,8 +149,8 @@ fn parse_graph(bytes: &[u8], opset: i64) -> Option<Graph> {
         match (field, wire) {
             (1, 2) => raw_nodes.push(parse_node(r.read_bytes()?)?),
             (5, 2) => {
-                let t = parse_tensor(r.read_bytes()?)?;
-                initializers.insert(t.name.clone(), t);
+                let (name, tensor) = parse_tensor(r.read_bytes()?)?;
+                initializers.insert(name, tensor);
             }
             (11, 2) => inputs.push(parse_value_info_name(r.read_bytes()?)?),
             (12, 2) => outputs.push(parse_value_info_name(r.read_bytes()?)?),
@@ -161,43 +160,35 @@ fn parse_graph(bytes: &[u8], opset: i64) -> Option<Graph> {
 
     // Collapse Identity chains and fold Constant nodes into initializers.
     let mut alias: HashMap<String, String> = HashMap::new();
-    let resolve = |name: &str, alias: &HashMap<String, String>| -> String {
-        let mut cur = name;
-        let mut steps = 0;
-        while let Some(next) = alias.get(cur) {
-            cur = next.as_str();
-            steps += 1;
-            if steps > 1024 {
-                break;
-            }
+    // Nodes are in topological order, so an Identity's input is already resolved.
+    // Bound the total expansion when a long name has many short aliases.
+    let mut budget = bytes.len();
+    let mut resolve = |name: &mut String, alias: &HashMap<String, String>| {
+        if let Some(target) = alias.get(name) {
+            budget = budget.checked_sub(target.len())?;
+            name.clone_from(target);
         }
-        cur.to_string()
+        Some(())
     };
 
     let mut nodes = Vec::with_capacity(raw_nodes.len());
     for mut n in raw_nodes {
         for inp in &mut n.inputs {
-            if !inp.is_empty() {
-                *inp = resolve(inp, &alias);
-            }
+            resolve(inp, &alias)?;
         }
-        if n.op_type == "Identity" && n.inputs.len() == 1 && n.outputs.len() == 1 {
-            alias.insert(n.outputs[0].clone(), n.inputs[0].clone());
+        if n.op_type == "Identity" {
+            alias.insert(n.outputs.pop()?, n.inputs.pop()?);
             continue;
         }
-        if n.op_type == "Constant"
-            && n.outputs.len() == 1
-            && let Some(AttrValue::Tensor(mut t)) = n.attrs.remove("value")
-        {
-            t.name = n.outputs[0].clone();
-            initializers.insert(t.name.clone(), t);
+        if n.op_type == "Constant" && let Some(AttrValue::Tensor(t)) = n.attrs.remove("value") {
+            initializers.insert(n.outputs.pop()?, t);
             continue;
         }
         nodes.push(n);
     }
 
     for out in &mut outputs {
-        *out = resolve(out, &alias);
+        resolve(out, &alias)?;
     }
 
     // Filter out initializers from graph inputs (opset < 9 sometimes lists them in both).
@@ -237,10 +228,30 @@ fn parse_node(bytes: &[u8]) -> Option<Node> {
                     attrs.insert(k, v);
                 }
             }
+            (7, 2) => {
+                if !r.read_bytes()?.is_empty() {
+                    return None; // Custom operator domain.
+                }
+            }
             _ => r.skip(wire)?,
         }
     }
 
+    // The matchers index fixed operands directly. Only admit the signatures
+    // implemented by these kernels, including the single-output forms of pool and BN.
+    let arity = match op_type.as_str() {
+        "Constant" => 0..=0,
+        "Conv" => 2..=3,
+        "Concat" => 2..=4,
+        "Add" | "ConvTranspose" | "Div" | "MatMul" | "Mul" | "Pow" | "Reshape" | "Sub" => 2..=2,
+        "Resize" => 3..=3,
+        "Slice" => 4..=5,
+        "BatchNormalization" => 5..=5,
+        _ => 1..=1,
+    };
+    if !arity.contains(&inputs.len()) || outputs.len() != 1 || outputs[0].is_empty() {
+        return None;
+    }
     Some(Node { op_type, inputs, outputs, attrs })
 }
 
@@ -252,7 +263,6 @@ fn parse_attribute(bytes: &[u8]) -> Option<Option<(String, AttrValue)>> {
     let mut i_val: Option<i64> = None;
     let mut s_val: Option<Vec<u8>> = None;
     let mut t_val: Option<Tensor> = None;
-    let mut floats = Vec::new();
     let mut ints = Vec::new();
 
     while !r.is_eof() {
@@ -262,21 +272,15 @@ fn parse_attribute(bytes: &[u8]) -> Option<Option<(String, AttrValue)>> {
             (2, 5) => f_val = Some(r.read_f32()?),
             (3, 0) => i_val = Some(r.read_varint()? as i64),
             (4, 2) => s_val = Some(r.read_bytes()?.to_vec()),
-            (5, 2) => t_val = Some(parse_tensor(r.read_bytes()?)?),
-            (7, 5) => floats.push(r.read_f32()?),
+            (5, 2) => t_val = Some(parse_tensor(r.read_bytes()?)?.1),
             (7, 2) => {
-                let mut sub = Reader::new(r.read_bytes()?);
-                while !sub.is_eof() {
-                    floats.push(sub.read_f32()?);
+                // Unused packed floats still need a whole number of fixed32 values.
+                if !r.read_bytes()?.len().is_multiple_of(4) {
+                    return None;
                 }
             }
             (8, 0) => ints.push(r.read_varint()? as i64),
-            (8, 2) => {
-                let mut sub = Reader::new(r.read_bytes()?);
-                while !sub.is_eof() {
-                    ints.push(sub.read_varint()? as i64);
-                }
-            }
+            (8, 2) => r.read_packed_i64(&mut ints)?,
             (20, 0) => attr_type = r.read_varint()? as i64,
             _ => r.skip(wire)?,
         }
@@ -287,7 +291,6 @@ fn parse_attribute(bytes: &[u8]) -> Option<Option<(String, AttrValue)>> {
         2 => AttrValue::Int(i_val.unwrap_or(0)),
         3 => AttrValue::String(String::from_utf8(s_val.unwrap_or_default()).ok()?),
         4 => AttrValue::Tensor(t_val?),
-        6 => return Some(None),
         7 => AttrValue::Ints(ints),
         0 => {
             // Inferred when type field omitted
@@ -311,7 +314,7 @@ fn parse_attribute(bytes: &[u8]) -> Option<Option<(String, AttrValue)>> {
     Some(Some((name, val)))
 }
 
-fn parse_tensor(bytes: &[u8]) -> Option<Tensor> {
+fn parse_tensor(bytes: &[u8]) -> Option<(String, Tensor)> {
     let mut r = Reader::new(bytes);
     let mut dims = Vec::new();
     let mut data_type = 0i32;
@@ -351,18 +354,18 @@ fn parse_tensor(bytes: &[u8]) -> Option<Tensor> {
                 }
             }
             (7, 0) => int64_data.push(r.read_varint()? as i64),
-            (7, 2) => {
-                let mut sub = Reader::new(r.read_bytes()?);
-                while !sub.is_eof() {
-                    int64_data.push(sub.read_varint()? as i64);
-                }
-            }
+            (7, 2) => r.read_packed_i64(&mut int64_data)?,
             (8, 2) => name = r.read_string()?,
             (9, 2) => raw_data = Some(r.read_bytes()?),
             _ => r.skip(wire)?,
         }
     }
 
+    // Resize can have an empty ROI vector. Matrices and convolution weights
+    // must have a positive reduction dimension before reaching the microkernels.
+    if dims != [0] && dims.contains(&0) {
+        return None;
+    }
     let expected: usize = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d))?;
 
     let data = match data_type {
@@ -437,7 +440,7 @@ fn parse_tensor(bytes: &[u8]) -> Option<Tensor> {
         _ => return None,
     };
 
-    Some(Tensor { name, dims, data })
+    Some((name, Tensor { dims, data }))
 }
 
 /// Convert IEEE 754 binary16 bits to `f32`.
@@ -499,12 +502,24 @@ impl<'a> Reader<'a> {
         Some(((v >> 3) as u32, (v & 7) as u8))
     }
 
-    fn read_bytes(&mut self) -> Option<&'a [u8]> {
-        let len = usize::try_from(self.read_varint()?).ok()?;
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(len)?;
         let s = self.buf.get(self.pos..end)?;
         self.pos = end;
         Some(s)
+    }
+
+    fn read_bytes(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.read_varint()?).ok()?;
+        self.take(len)
+    }
+
+    fn read_packed_i64(&mut self, values: &mut Vec<i64>) -> Option<()> {
+        let mut sub = Reader::new(self.read_bytes()?);
+        while !sub.is_eof() {
+            values.push(sub.read_varint()? as i64);
+        }
+        Some(())
     }
 
     fn read_string(&mut self) -> Option<String> {
@@ -512,38 +527,15 @@ impl<'a> Reader<'a> {
     }
 
     fn read_f32(&mut self) -> Option<f32> {
-        let end = self.pos.checked_add(4)?;
-        let s = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
     fn skip(&mut self, wire: u8) -> Option<()> {
         match wire {
-            0 => {
-                self.read_varint()?;
-                Some(())
-            }
-            1 => {
-                let end = self.pos.checked_add(8)?;
-                if end > self.buf.len() {
-                    return None;
-                }
-                self.pos = end;
-                Some(())
-            }
-            2 => {
-                self.read_bytes()?;
-                Some(())
-            }
-            5 => {
-                let end = self.pos.checked_add(4)?;
-                if end > self.buf.len() {
-                    return None;
-                }
-                self.pos = end;
-                Some(())
-            }
+            0 => self.read_varint().map(|_| ()),
+            1 => self.take(8).map(|_| ()),
+            2 => self.read_bytes().map(|_| ()),
+            5 => self.take(4).map(|_| ()),
             _ => None,
         }
     }

@@ -490,68 +490,6 @@ unsafe fn or_ink_row_avx2(row: &[u8], thr: u8, ink_dark: bool, dst: &mut [u8]) {
     or_ink_row_scalar(&row[i..], thr, ink_dark, &mut dst[i..]);
 }
 
-/// Fast AVX2 sum of a contiguous `f32` slice (used by analytical scanline `quad_mean_score`).
-#[cfg(feature = "paddle")]
-#[inline]
-pub(crate) fn sum_f32_slice(xs: &[f32]) -> f32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if xs.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 verified at runtime.
-        return unsafe { sum_f32_slice_avx2(xs) };
-    }
-    sum_f32_slice_scalar(xs)
-}
-
-#[cfg(feature = "paddle")]
-#[inline]
-pub(crate) fn sum_f32_slice_scalar(xs: &[f32]) -> f32 {
-    let mut s = 0.0f32;
-    for &v in xs {
-        s += v;
-    }
-    s
-}
-
-#[cfg(all(feature = "paddle", any(target_arch = "x86", target_arch = "x86_64")))]
-#[target_feature(enable = "avx2")]
-unsafe fn sum_f32_slice_avx2(xs: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let n = xs.len();
-    let p = xs.as_ptr();
-    let mut a0 = _mm256_setzero_ps();
-    let mut a1 = _mm256_setzero_ps();
-    let mut a2 = _mm256_setzero_ps();
-    let mut a3 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    while i + 32 <= n {
-        a0 = _mm256_add_ps(a0, unsafe { _mm256_loadu_ps(p.add(i)) });
-        a1 = _mm256_add_ps(a1, unsafe { _mm256_loadu_ps(p.add(i + 8)) });
-        a2 = _mm256_add_ps(a2, unsafe { _mm256_loadu_ps(p.add(i + 16)) });
-        a3 = _mm256_add_ps(a3, unsafe { _mm256_loadu_ps(p.add(i + 24)) });
-        i += 32;
-    }
-    let mut acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
-    while i + 8 <= n {
-        acc = _mm256_add_ps(acc, unsafe { _mm256_loadu_ps(p.add(i)) });
-        i += 8;
-    }
-    let lo = _mm256_castps256_ps128(acc);
-    let hi = _mm256_extractf128_ps(acc, 1);
-    let s4 = _mm_add_ps(lo, hi);
-    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 0x55));
-    let mut sum = _mm_cvtss_f32(s1);
-    while i < n {
-        sum += unsafe { *p.add(i) };
-        i += 1;
-    }
-    sum
-}
-
 // ---------- Direct-Resize Stem SIMD Helpers (bit-exact with scalar oracles) ----------
 
 /// Check whether all `pixels` RGBA8 pixels in `rgba` have `alpha == 255`.

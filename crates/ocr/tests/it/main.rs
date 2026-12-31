@@ -9,6 +9,21 @@ fn incomplete_images_never_reach_pixel_kernels() {
     assert!(ImageRef::new(&[0; 4], 1, 2, usize::MAX).is_err());
 }
 
+#[cfg(feature = "paddle")]
+#[test]
+fn detector_requires_one_score_per_pixel() {
+    use reader_ocr::paddle::{Detector, detect};
+
+    // Single ONNX GlobalAveragePool: three scores instead of a 32x32 plane. The
+    // inverse mismatch would write past the end of the threshold mask.
+    let model = b"\x08\x07:X\n\x19\n\x01X\x12\x01Y\x22\x11GlobalAveragePool\x12\x01g\
+                  Z\x1b\n\x01X\x12\x16\n\x14\x08\x01\x12\x10\n\x02\x08\x01\n\x02\x08\x03\n\x02\x08 \n\x02\x08 \
+                  b\x1b\n\x01Y\x12\x16\n\x14\x08\x01\x12\x10\n\x02\x08\x01\n\x02\x08\x03\n\x02\x08\x01\n\x02\x08\x01B\x04\n\x00\x10\x0b";
+    let det = Detector::from_bytes(model.to_vec(), "").unwrap();
+    let image = ImageRef::new(&[255; 16 * 16 * 4], 16, 16, 64).unwrap();
+    assert!(matches!(detect(&det, image, 32, None), Err(reader_ocr::OcrError::Model(_))));
+}
+
 /// The copied text of a page whose lines are at `(x, y)`, 10 px a character and 20 high.
 fn read(lines: &[(f32, f32, &str)]) -> String {
     let pixels = vec![255; 4 * 1000 * 1000];

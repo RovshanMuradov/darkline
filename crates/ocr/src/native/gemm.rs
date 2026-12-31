@@ -10,7 +10,7 @@ use crate::native::pool::{AlignedBuf, EnginePool, ThreadScratch};
 
 #[cfg(target_arch = "x86_64")]
 use crate::native::math::{
-    avx2_bias_gelu_2x16_store_asm, avx2_exp_ps, avx2_gelu_32_inplace_asm, avx2_gelu_ps,
+    asm_gelu_4x8, avx2_bias_gelu_2x16_store_asm, exp_avx2, avx2_gelu_32_inplace_asm, avx2_gelu_ps,
     avx2_hardswish_ps, avx2_sigmoid_ps, avx2_silu_ps, hsum256_ps, GeluConsts, GELU_CONSTS,
 };
 
@@ -44,7 +44,7 @@ impl PanelWidth {
     /// ASM + L1d-pinned `KC_N16 = 384`) for widths divisible by 16 (`16, 48, 96, 192, 384, 768`).
     #[inline]
     pub fn auto(n: usize) -> Self {
-        if n == 24 || (n >= 24 && n.is_multiple_of(24) && !n.is_multiple_of(16)) {
+        if n.is_multiple_of(24) && !n.is_multiple_of(16) {
             PanelWidth::N24
         } else {
             PanelWidth::N16
@@ -159,17 +159,20 @@ impl Default for PackedB {
 }
 
 fn scale_packed_b_scalar(src: &[f32], dst: &mut [f32], k: usize, n: usize, nr: usize, scale: &[f32]) {
-    let n_panels = n.div_ceil(nr);
-    for pb in 0..n_panels {
-        let n0 = pb * nr;
-        let n_len = (n - n0).min(nr);
-        let mut s_pad = [0.0f32; 24];
-        s_pad[..n_len].copy_from_slice(&scale[n0..n0 + n_len]);
+    for (pb, panel) in scale[..n].chunks(nr).enumerate() {
+        let mut padded;
+        let factors = if panel.len() == nr {
+            panel
+        } else {
+            padded = [0.0; 24];
+            padded[..panel.len()].copy_from_slice(panel);
+            &padded[..nr]
+        };
         let base = pb * k * nr;
         for kk in 0..k {
             let off = base + kk * nr;
             for l in 0..nr {
-                dst[off + l] = src[off + l] * s_pad[l];
+                dst[off + l] = src[off + l] * factors[l];
             }
         }
     }
@@ -186,14 +189,17 @@ unsafe fn scale_packed_b_avx2(
     scale: &[f32],
 ) {
     use std::arch::x86_64::*;
-    let n_panels = n.div_ceil(nr);
-    for pb in 0..n_panels {
-        let n0 = pb * nr;
-        let n_len = (n - n0).min(nr);
-        let mut s_pad = [0.0f32; 24];
-        s_pad[..n_len].copy_from_slice(&scale[n0..n0 + n_len]);
-        let s0 = unsafe { _mm256_loadu_ps(s_pad.as_ptr()) };
-        let s1 = unsafe { _mm256_loadu_ps(s_pad.as_ptr().add(8)) };
+    for (pb, panel) in scale[..n].chunks(nr).enumerate() {
+        let mut padded;
+        let factors = if panel.len() == nr {
+            panel
+        } else {
+            padded = [0.0; 24];
+            padded[..panel.len()].copy_from_slice(panel);
+            &padded[..nr]
+        };
+        let s0 = unsafe { _mm256_loadu_ps(factors.as_ptr()) };
+        let s1 = unsafe { _mm256_loadu_ps(factors.as_ptr().add(8)) };
         let base = pb * k * nr;
         if nr == 16 {
             for kk in 0..k {
@@ -204,7 +210,7 @@ unsafe fn scale_packed_b_avx2(
                 }
             }
         } else {
-            let s2 = unsafe { _mm256_loadu_ps(s_pad.as_ptr().add(16)) };
+            let s2 = unsafe { _mm256_loadu_ps(factors.as_ptr().add(16)) };
             for kk in 0..k {
                 let off = base + kk * 24;
                 unsafe {
@@ -373,54 +379,89 @@ pub(crate) unsafe fn gemm_packed_tile(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        unsafe { gemm_packed_tile_neon(a, lda, b, c, ldc, m, epi) };
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        unsafe { gemm_packed_tile_wasm(a, lda, b, c, ldc, m, epi) };
+        unsafe { gemm_packed_tile_simd(a, lda, b, c, ldc, m, epi) };
         return;
     }
     #[allow(unreachable_code)]
     unsafe { gemm_packed_tile_scalar(a, lda, b, c, ldc, m, epi) };
 }
 
-/// Parallel GEMM over `M` rows on `EnginePool` (no `gap_acc`; use `gemm_packed_par_gap` if GAP is needed).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_packed_par(
-    pool: &EnginePool,
+/// An in-place residual must be read through the same borrow that writes the output.
+pub(crate) enum Output<'a> {
+    Write(Option<&'a [f32]>, Activation),
+    Add(&'a [f32]),
+}
+
+/// GEMM over contiguous rows. A worker already processing a line owns the full tile.
+pub(crate) fn gemm_packed(
+    pool: Option<&EnginePool>,
     a: &[f32],
-    lda: usize,
     b: &PackedB,
     c: &mut [f32],
-    ldc: usize,
     m: usize,
-    epi: Epilogue<'_>,
+    output: Output<'_>,
 ) {
-    debug_assert!(epi.gap_acc.is_none());
     if m == 0 || b.n == 0 {
         return;
     }
-    let tiles = m.div_ceil(MC);
+    assert!(b.k > 0 && b.k <= a.len() / m && b.n <= c.len() / m);
     let a_addr = a.as_ptr() as usize;
-    let c_addr = c.as_mut_ptr() as usize;
-    pool.par_for(tiles, |_tid, t| {
+    let dst = c.as_mut_ptr();
+    let epi = match output {
+        Output::Write(bias, act) => Epilogue::bias_act(bias, act),
+        Output::Add(bias) => Epilogue {
+            residual: Some((dst, b.n)),
+            ..Epilogue::bias_act(Some(bias), Activation::None)
+        },
+    };
+    assert!(epi.bias.is_none_or(|bias| bias.len() == b.n));
+    let Some(pool) = pool else {
+        unsafe { gemm_packed_tile(a.as_ptr(), b.k, b, dst, b.n, m, epi) };
+        return;
+    };
+    let c_addr = dst as usize;
+    pool.par_for(m.div_ceil(MC), |_tid, t| {
         let r0 = t * MC;
         let rm = (m - r0).min(MC);
         unsafe {
             gemm_packed_tile(
-                (a_addr as *const f32).add(r0 * lda),
-                lda,
+                (a_addr as *const f32).add(r0 * b.k),
+                b.k,
                 b,
-                (c_addr as *mut f32).add(r0 * ldc),
-                ldc,
+                (c_addr as *mut f32).add(r0 * b.n),
+                b.n,
                 rm,
                 epi.offset_rows(r0),
             );
         }
     });
+}
+
+#[inline]
+unsafe fn store_scalar(
+    mut v: f32,
+    col: usize,
+    row_offset: usize,
+    dst_row: *mut f32,
+    res_row: Option<*const f32>,
+    epi: Epilogue<'_>,
+) {
+    if let Some(bias) = epi.bias {
+        v += bias[col];
+    }
+    if let Some(se) = epi.se_scale {
+        v *= se[col];
+    }
+    if let Some(rp) = res_row {
+        v += unsafe { *rp.add(row_offset) };
+    }
+    v = apply_act_scalar(v, epi.act);
+    if let Some(gp) = epi.gap_acc {
+        unsafe { *gp.add(col) += v };
+    }
+    unsafe { *dst_row.add(row_offset) = v };
 }
 
 /// Portable scalar oracle for `gemm_packed_tile`. Always kept intact as fallback + checkasm oracle.
@@ -454,21 +495,7 @@ pub(crate) unsafe fn gemm_packed_tile_scalar(
             }
             for (l, &acc_l) in acc.iter().enumerate().take(n_len) {
                 let col = n0 + l;
-                let mut v = acc_l;
-                if let Some(bias) = epi.bias {
-                    v += bias[col];
-                }
-                if let Some(se) = epi.se_scale {
-                    v *= se[col];
-                }
-                if let Some(rp) = res_row {
-                    v += unsafe { *rp.add(col) };
-                }
-                v = apply_act_scalar(v, epi.act);
-                if let Some(gp) = epi.gap_acc {
-                    unsafe { *gp.add(col) += v };
-                }
-                unsafe { *c_row.add(col) = v };
+                unsafe { store_scalar(acc_l, col, col, c_row, res_row, epi) };
             }
         }
     }
@@ -497,14 +524,9 @@ pub(crate) unsafe fn gemm_packed_multi_k(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        unsafe { gemm_packed_multi_k_neon(slices, lda, b, c, ldc, m, epi) };
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        unsafe { gemm_packed_multi_k_wasm(slices, lda, b, c, ldc, m, epi) };
+        unsafe { gemm_packed_multi_k_simd(slices, lda, b, c, ldc, m, epi) };
         return;
     }
     #[allow(unreachable_code)]
@@ -543,21 +565,7 @@ pub(crate) unsafe fn gemm_packed_multi_k_scalar(
             }
             for (l, &acc_l) in acc.iter().enumerate().take(n_len) {
                 let col = n0 + l;
-                let mut v = acc_l;
-                if let Some(bias) = epi.bias {
-                    v += bias[col];
-                }
-                if let Some(se) = epi.se_scale {
-                    v *= se[col];
-                }
-                if let Some(rp) = res_row {
-                    v += unsafe { *rp.add(col) };
-                }
-                v = apply_act_scalar(v, epi.act);
-                if let Some(gp) = epi.gap_acc {
-                    unsafe { *gp.add(col) += v };
-                }
-                unsafe { *c_row.add(col) = v };
+                unsafe { store_scalar(acc_l, col, col, c_row, res_row, epi) };
             }
         }
     }
@@ -1257,6 +1265,58 @@ unsafe fn ukernel_2x24_asm(
     }
 }
 
+// The zero-init kernel clobbers a3; the accumulating kernel first loads through it.
+#[cfg(target_arch = "x86_64")]
+macro_rules! specialized_ukernel {
+    ($name:ident, $kloop:ident, $store:ident, $init:ident, [$($acc:ident)?], [$($scratch:ident)?],
+     [$($input:ident: $ty:ty),*], [$($epi:ident),*]) => {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $name(
+            a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize,
+            $($acc: *const f32,)?
+            $($input: $ty,)*
+            out_ptr: *mut f32, ldc_bytes: usize,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    $init!(),
+                    "lea {lda2}, [{lda} + {lda}]",
+                    "lea {a3}, [{a0} + {lda2}]",
+                    "add {a3}, {lda}",
+                    $kloop!("6f"),
+                    "6:",
+                    $($epi!(),)*
+                    $store!(),
+                    a0 = inout(reg) a_ptr => _,
+                    b = inout(reg) b_ptr => _,
+                    k = inout(reg) k => _,
+                    lda = in(reg) lda_bytes,
+                    $(a3 = inout(reg) $acc => _,)?
+                    $($input = in(reg) $input,)*
+                    out = in(reg) out_ptr,
+                    ldc = in(reg) ldc_bytes,
+                    lda2 = out(reg) _,
+                    $($scratch = out(reg) _,)?
+                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! specialized_pair {
+    ($zero:ident, $acc:ident, $kloop:ident, $store:ident, $inputs:tt, $epi:tt) => {
+        specialized_ukernel!($zero, $kloop, $store, asm_zero_ymm0_11, [], [a3], $inputs, $epi);
+        specialized_ukernel!($acc, $kloop, $store, asm_load_ymm0_11_from_a3, [acc_in], [], $inputs, $epi);
+    };
+}
+
 /// Macro generating ZERO-BRANCH specialized fused-epilogue inline ASM microkernels (`raw`, `bias`,
 /// `bias_relu`, `bias_res`, `res`) in both zero-init (single-KC) and acc-init (multi-KC) forms,
 /// with ZERO `FusedStoreArgs` struct indirection and ZERO epilogue branches!
@@ -1268,317 +1328,15 @@ macro_rules! define_specialized_ukernels {
      $fn_brelu:ident, $fn_brelu_acc:ident,
      $fn_bres:ident, $fn_bres_acc:ident,
      $fn_res:ident, $fn_res_acc:ident) => {
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_raw(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_raw_acc(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, acc_in: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_load_ymm0_11_from_a3!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    a3 = inout(reg) acc_in => _,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_bias(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_bias_acc(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, acc_in: *const f32, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_load_ymm0_11_from_a3!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    a3 = inout(reg) acc_in => _,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_brelu(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    asm_epi_relu_ymm0_11!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_brelu_acc(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, acc_in: *const f32, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_load_ymm0_11_from_a3!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    asm_epi_relu_ymm0_11!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    a3 = inout(reg) acc_in => _,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_bres(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, bias_ptr: *const f32, res_ptr: *const f32, ldr_bytes: usize, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    $res_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    bias = in(reg) bias_ptr,
-                    res = in(reg) res_ptr,
-                    ldr = in(reg) ldr_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_bres_acc(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, acc_in: *const f32, bias_ptr: *const f32, res_ptr: *const f32, ldr_bytes: usize, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_load_ymm0_11_from_a3!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $bias_m!(),
-                    $res_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    a3 = inout(reg) acc_in => _,
-                    bias = in(reg) bias_ptr,
-                    res = in(reg) res_ptr,
-                    ldr = in(reg) ldr_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_res(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, res_ptr: *const f32, ldr_bytes: usize, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $res_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    res = in(reg) res_ptr,
-                    ldr = in(reg) ldr_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $fn_res_acc(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, acc_in: *const f32, res_ptr: *const f32, ldr_bytes: usize, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_load_ymm0_11_from_a3!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("6f"),
-                    "6:",
-                    $res_m!(),
-                    $store_m!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    a3 = inout(reg) acc_in => _,
-                    res = in(reg) res_ptr,
-                    ldr = in(reg) ldr_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
+        specialized_pair!($fn_raw, $fn_raw_acc, $kloop, $store_m, [], []);
+        specialized_pair!($fn_bias, $fn_bias_acc, $kloop, $store_m,
+            [bias: *const f32], [$bias_m]);
+        specialized_pair!($fn_brelu, $fn_brelu_acc, $kloop, $store_m,
+            [bias: *const f32], [$bias_m, asm_epi_relu_ymm0_11]);
+        specialized_pair!($fn_bres, $fn_bres_acc, $kloop, $store_m,
+            [bias: *const f32, res: *const f32, ldr: usize], [$bias_m, $res_m]);
+        specialized_pair!($fn_res, $fn_res_acc, $kloop, $store_m,
+            [res: *const f32, ldr: usize], [$res_m]);
     };
 }
 
@@ -1639,116 +1397,9 @@ macro_rules! asm_epilogue_6x16_bias_gelu {
              vandps ymm0, ymm0, ymm15\n\
              vandps ymm1, ymm1, ymm15\n\
              vandps ymm2, ymm2, ymm15\n\
-             vandps ymm3, ymm3, ymm15\n\
-             vminps ymm0, ymm0, ymm14\n\
-             vminps ymm1, ymm1, ymm14\n\
-             vminps ymm2, ymm2, ymm14\n\
-             vminps ymm3, ymm3, ymm14\n\
-             vmovaps [{a3} + 0],  ymm0\n\
-             vmovaps [{a3} + 32], ymm1\n\
-             vmovaps [{a3} + 64], ymm2\n\
-             vmovaps [{a3} + 96], ymm3\n\
-             vmulps ymm0, ymm0, ymm0\n\
-             vmulps ymm1, ymm1, ymm1\n\
-             vmulps ymm2, ymm2, ymm2\n\
-             vmulps ymm3, ymm3, ymm3\n\
-             vbroadcastss ymm4,  dword ptr [{c} + 16]\n\
-             vbroadcastss ymm12, dword ptr [{c} + 20]\n\
-             vbroadcastss ymm8,  dword ptr [{c} + 40]\n\
-             vbroadcastss ymm13, dword ptr [{c} + 44]\n\
-             vmovaps ymm5, ymm4\n\
-             vmovaps ymm6, ymm4\n\
-             vmovaps ymm7, ymm4\n\
-             vmovaps ymm9, ymm8\n\
-             vmovaps ymm10, ymm8\n\
-             vmovaps ymm11, ymm8\n\
-             vfmadd213ps ymm4,  ymm0, ymm12\n\
-             vfmadd213ps ymm5,  ymm1, ymm12\n\
-             vfmadd213ps ymm6,  ymm2, ymm12\n\
-             vfmadd213ps ymm7,  ymm3, ymm12\n\
-             vfmadd213ps ymm8,  ymm0, ymm13\n\
-             vfmadd213ps ymm9,  ymm1, ymm13\n\
-             vfmadd213ps ymm10, ymm2, ymm13\n\
-             vfmadd213ps ymm11, ymm3, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 24]\n\
-             vbroadcastss ymm13, dword ptr [{c} + 48]\n\
-             vfmadd213ps ymm4,  ymm0, ymm12\n\
-             vfmadd213ps ymm5,  ymm1, ymm12\n\
-             vfmadd213ps ymm6,  ymm2, ymm12\n\
-             vfmadd213ps ymm7,  ymm3, ymm12\n\
-             vfmadd213ps ymm8,  ymm0, ymm13\n\
-             vfmadd213ps ymm9,  ymm1, ymm13\n\
-             vfmadd213ps ymm10, ymm2, ymm13\n\
-             vfmadd213ps ymm11, ymm3, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 28]\n\
-             vbroadcastss ymm13, dword ptr [{c} + 52]\n\
-             vfmadd213ps ymm4,  ymm0, ymm12\n\
-             vfmadd213ps ymm5,  ymm1, ymm12\n\
-             vfmadd213ps ymm6,  ymm2, ymm12\n\
-             vfmadd213ps ymm7,  ymm3, ymm12\n\
-             vfmadd213ps ymm8,  ymm0, ymm13\n\
-             vfmadd213ps ymm9,  ymm1, ymm13\n\
-             vfmadd213ps ymm10, ymm2, ymm13\n\
-             vfmadd213ps ymm11, ymm3, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 32]\n\
-             vbroadcastss ymm13, dword ptr [{c} + 56]\n\
-             vfmadd213ps ymm4,  ymm0, ymm12\n\
-             vfmadd213ps ymm5,  ymm1, ymm12\n\
-             vfmadd213ps ymm6,  ymm2, ymm12\n\
-             vfmadd213ps ymm7,  ymm3, ymm12\n\
-             vfmadd213ps ymm8,  ymm0, ymm13\n\
-             vfmadd213ps ymm9,  ymm1, ymm13\n\
-             vfmadd213ps ymm10, ymm2, ymm13\n\
-             vfmadd213ps ymm11, ymm3, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 36]\n\
-             vbroadcastss ymm13, dword ptr [{c} + 60]\n\
-             vfmadd213ps ymm4,  ymm0, ymm12\n\
-             vfmadd213ps ymm5,  ymm1, ymm12\n\
-             vfmadd213ps ymm6,  ymm2, ymm12\n\
-             vfmadd213ps ymm7,  ymm3, ymm12\n\
-             vfmadd213ps ymm8,  ymm0, ymm13\n\
-             vfmadd213ps ymm9,  ymm1, ymm13\n\
-             vfmadd213ps ymm10, ymm2, ymm13\n\
-             vfmadd213ps ymm11, ymm3, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 12]\n\
-             vrcpps ymm0, ymm8\n\
-             vrcpps ymm1, ymm9\n\
-             vrcpps ymm2, ymm10\n\
-             vrcpps ymm3, ymm11\n\
-             vfnmadd213ps ymm8,  ymm0, ymm12\n\
-             vfnmadd213ps ymm9,  ymm1, ymm12\n\
-             vfnmadd213ps ymm10, ymm2, ymm12\n\
-             vfnmadd213ps ymm11, ymm3, ymm12\n\
-             vmulps ymm0, ymm0, ymm8\n\
-             vmulps ymm1, ymm1, ymm9\n\
-             vmulps ymm2, ymm2, ymm10\n\
-             vmulps ymm3, ymm3, ymm11\n\
-             vmulps ymm4, ymm4, ymm0\n\
-             vmulps ymm5, ymm5, ymm1\n\
-             vmulps ymm6, ymm6, ymm2\n\
-             vmulps ymm7, ymm7, ymm3\n\
-             vmulps ymm4, ymm4, ymmword ptr [{a3} + 0]\n\
-             vmulps ymm5, ymm5, ymmword ptr [{a3} + 32]\n\
-             vmulps ymm6, ymm6, ymmword ptr [{a3} + 64]\n\
-             vmulps ymm7, ymm7, ymmword ptr [{a3} + 96]\n\
-             vminps ymm4, ymm4, ymm13\n\
-             vminps ymm5, ymm5, ymm13\n\
-             vminps ymm6, ymm6, ymm13\n\
-             vminps ymm7, ymm7, ymm13\n\
-             vbroadcastss ymm12, dword ptr [{c} + 0]\n\
-             vmulps ymm8,  ymm12, ymmword ptr [{buf} + 0]\n\
-             vmulps ymm9,  ymm12, ymmword ptr [{buf} + 32]\n\
-             vmulps ymm10, ymm12, ymmword ptr [{buf} + 64]\n\
-             vmulps ymm11, ymm12, ymmword ptr [{buf} + 96]\n\
-             vandps ymm0,  ymm8,  ymm15\n\
-             vandps ymm1,  ymm9,  ymm15\n\
-             vandps ymm2,  ymm10, ymm15\n\
-             vandps ymm3,  ymm11, ymm15\n\
-             vfmadd213ps ymm4, ymm0, ymm8\n\
-             vfmadd213ps ymm5, ymm1, ymm9\n\
-             vfmadd213ps ymm6, ymm2, ymm10\n\
-             vfmadd213ps ymm7, ymm3, ymm11\n\
-             vmovups [{out} + 0],         ymm4\n\
+             vandps ymm3, ymm3, ymm15\n",
+            asm_gelu_4x8!(),
+            "vmovups [{out} + 0],         ymm4\n\
              vmovups [{out} + 32],        ymm5\n\
              vmovups [{out} + {ldc} + 0], ymm6\n\
              vmovups [{out} + {ldc} + 32], ymm7\n\
@@ -3395,126 +3046,33 @@ unsafe fn store_epilogue_neon(
             }
         }
         for l in vec_cols..n_len {
-            let col = n0 + l;
-            let mut val = unsafe { *src_row.add(l) };
-            if let Some(bias) = epi.bias {
-                val += bias[col];
-            }
-            if let Some(se) = epi.se_scale {
-                val *= se[col];
-            }
-            if let Some(rp) = res_row {
-                val += unsafe { *rp.add(l) };
-            }
-            val = apply_act_scalar(val, epi.act);
-            if let Some(gp) = epi.gap_acc {
-                unsafe { *gp.add(col) += val };
-            }
-            unsafe { *dst_row.add(l) = val };
+            unsafe { store_scalar(*src_row.add(l), n0 + l, l, dst_row, res_row, epi) };
         }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_tile_neon(
+use self::store_epilogue_neon as store_epilogue_simd;
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn ukernel_simd(
+    (rm, nr): (usize, usize),
     a: *const f32,
     lda: usize,
-    b: &PackedB,
-    c: *mut f32,
-    ldc: usize,
-    m: usize,
-    epi: Epilogue<'_>,
+    b: *const f32,
+    k: usize,
+    tile: *mut f32,
+    accumulate: bool,
 ) {
-    let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
-    let tile_ptr = tile.as_mut_ptr() as *mut f32;
-    let nr = b.panel.nr();
-    let n_panels = b.n.div_ceil(nr);
-    let mut m0 = 0usize;
-    while m0 < m {
-        let m_blk = (m - m0).min(MC);
-        let a_blk = unsafe { a.add(m0 * lda) };
-        let c_blk = unsafe { c.add(m0 * ldc) };
-        let epi_blk = epi.offset_rows(m0);
-        for pb in 0..n_panels {
-            let n0 = pb * nr;
-            let n_len = (b.n - n0).min(nr);
-            let bp = b.panel_ptr(pb, 0);
-            let mut r = 0usize;
-            while r < m_blk {
-                let rm = (m_blk - r).min(4);
-                let a_r = unsafe { a_blk.add(r * lda) };
-                let c_r = unsafe { c_blk.add(r * ldc) };
-                let epi_r = epi_blk.offset_rows(r);
-                if rm == 4 {
-                    if nr == 16 {
-                        unsafe { ukernel_4x16_neon(a_r, lda, bp, b.k, tile_ptr, false) };
-                    } else {
-                        unsafe {
-                            ukernel_4x12_neon(a_r, lda, bp, 24, b.k, tile_ptr, 24, false);
-                            ukernel_4x12_neon(a_r, lda, bp.add(12), 24, b.k, tile_ptr.add(12), 24, false);
-                        }
-                    }
-                } else {
-                    unsafe { ukernel_mx_neon(rm, nr, a_r, lda, bp, b.k, tile_ptr, false) };
-                }
-                unsafe { store_epilogue_neon(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
-                r += rm;
-            }
-        }
-        m0 += m_blk;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_multi_k_neon(
-    slices: &[(*const f32, usize, usize)],
-    lda: usize,
-    b: &PackedB,
-    c: *mut f32,
-    ldc: usize,
-    m: usize,
-    epi: Epilogue<'_>,
-) {
-    let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
-    let tile_ptr = tile.as_mut_ptr() as *mut f32;
-    let nr = b.panel.nr();
-    let n_panels = b.n.div_ceil(nr);
-    for pb in 0..n_panels {
-        let n0 = pb * nr;
-        let n_len = (b.n - n0).min(nr);
-        let mut r = 0usize;
-        while r < m {
-            let rm = (m - r).min(4);
-            let c_r = unsafe { c.add(r * ldc) };
-            let epi_r = epi.offset_rows(r);
-            let mut first = true;
-            for &(a_base, k_off, k_len) in slices {
-                if k_len == 0 {
-                    continue;
-                }
-                let a_r = unsafe { a_base.add(r * lda) };
-                let bp = b.panel_ptr(pb, k_off);
-                if rm == 4 {
-                    if nr == 16 {
-                        unsafe { ukernel_4x16_neon(a_r, lda, bp, k_len, tile_ptr, !first) };
-                    } else {
-                        unsafe {
-                            ukernel_4x12_neon(a_r, lda, bp, 24, k_len, tile_ptr, 24, !first);
-                            ukernel_4x12_neon(a_r, lda, bp.add(12), 24, k_len, tile_ptr.add(12), 24, !first);
-                        }
-                    }
-                } else {
-                    unsafe { ukernel_mx_neon(rm, nr, a_r, lda, bp, k_len, tile_ptr, !first) };
-                }
-                first = false;
-            }
-            if first {
-                unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
-            }
-            unsafe { store_epilogue_neon(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
-            r += rm;
+    if rm < 4 {
+        unsafe { ukernel_mx_neon(rm, nr, a, lda, b, k, tile, accumulate) };
+    } else if nr == 16 {
+        unsafe { ukernel_4x16_neon(a, lda, b, k, tile, accumulate) };
+    } else {
+        unsafe {
+            ukernel_4x12_neon(a, lda, b, 24, k, tile, 24, accumulate);
+            ukernel_4x12_neon(a, lda, b.add(12), 24, k, tile.add(12), 24, accumulate);
         }
     }
 }
@@ -3669,29 +3227,39 @@ unsafe fn store_epilogue_wasm(
             }
         }
         for l in vec_cols..n_len {
-            let col = n0 + l;
-            let mut val = unsafe { *src_row.add(l) };
-            if let Some(bias) = epi.bias {
-                val += bias[col];
-            }
-            if let Some(se) = epi.se_scale {
-                val *= se[col];
-            }
-            if let Some(rp) = res_row {
-                val += unsafe { *rp.add(l) };
-            }
-            val = apply_act_scalar(val, epi.act);
-            if let Some(gp) = epi.gap_acc {
-                unsafe { *gp.add(col) += val };
-            }
-            unsafe { *dst_row.add(l) = val };
+            unsafe { store_scalar(*src_row.add(l), n0 + l, l, dst_row, res_row, epi) };
         }
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use self::store_epilogue_wasm as store_epilogue_simd;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn ukernel_simd(
+    (rm, nr): (usize, usize),
+    a: *const f32,
+    lda: usize,
+    b: *const f32,
+    k: usize,
+    tile: *mut f32,
+    accumulate: bool,
+) {
+    if rm < 4 {
+        unsafe { ukernel_mx_wasm(rm, nr, a, lda, b, k, tile, accumulate) };
+    } else {
+        for col in (0..nr).step_by(8) {
+            unsafe { ukernel_4x8_wasm(a, lda, b.add(col), nr, k, tile.add(col), nr, accumulate) };
+        }
+    }
+}
+
+// ---------- Shared NEON and wasm SIMD128 panel traversal ----------
+
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_tile_wasm(
+unsafe fn gemm_packed_tile_simd(
     a: *const f32,
     lda: usize,
     b: &PackedB,
@@ -3720,16 +3288,8 @@ unsafe fn gemm_packed_tile_wasm(
                 let a_r = unsafe { a_blk.add(r * lda) };
                 let c_r = unsafe { c_blk.add(r * ldc) };
                 let epi_r = epi_blk.offset_rows(r);
-                if rm == 4 {
-                    let mut col = 0usize;
-                    while col < nr {
-                        unsafe { ukernel_4x8_wasm(a_r, lda, bp.add(col), nr, b.k, tile_ptr.add(col), nr, false) };
-                        col += 8;
-                    }
-                } else {
-                    unsafe { ukernel_mx_wasm(rm, nr, a_r, lda, bp, b.k, tile_ptr, false) };
-                }
-                unsafe { store_epilogue_wasm(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
+                unsafe { ukernel_simd((rm, nr), a_r, lda, bp, b.k, tile_ptr, false) };
+                unsafe { store_epilogue_simd(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
                 r += rm;
             }
         }
@@ -3737,9 +3297,9 @@ unsafe fn gemm_packed_tile_wasm(
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_multi_k_wasm(
+unsafe fn gemm_packed_multi_k_simd(
     slices: &[(*const f32, usize, usize)],
     lda: usize,
     b: &PackedB,
@@ -3767,21 +3327,13 @@ unsafe fn gemm_packed_multi_k_wasm(
                 }
                 let a_r = unsafe { a_base.add(r * lda) };
                 let bp = b.panel_ptr(pb, k_off);
-                if rm == 4 {
-                    let mut col = 0usize;
-                    while col < nr {
-                        unsafe { ukernel_4x8_wasm(a_r, lda, bp.add(col), nr, k_len, tile_ptr.add(col), nr, !first) };
-                        col += 8;
-                    }
-                } else {
-                    unsafe { ukernel_mx_wasm(rm, nr, a_r, lda, bp, k_len, tile_ptr, !first) };
-                }
+                unsafe { ukernel_simd((rm, nr), a_r, lda, bp, k_len, tile_ptr, !first) };
                 first = false;
             }
             if first {
                 unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
             }
-            unsafe { store_epilogue_wasm(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
+            unsafe { store_epilogue_simd(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
             r += rm;
         }
     }
@@ -3807,6 +3359,7 @@ pub(crate) fn ctc_argmax_cond_softmax(
     out_classes: &mut [u32],
     out_probs: &mut [f32],
     scratch: &mut [ThreadScratch],
+    cancel: &crate::CancelToken,
 ) {
     if total_t == 0 {
         return;
@@ -3818,6 +3371,7 @@ pub(crate) fn ctc_argmax_cond_softmax(
     debug_assert_eq!(out_probs.len(), total_t);
 
     let nt = pool.num_threads();
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = has_avx2_fma();
     let mc_ctc = if total_t >= nt * MC_CTC_MAX {
         MC_CTC_MAX
@@ -3825,26 +3379,17 @@ pub(crate) fn ctc_argmax_cond_softmax(
         (total_t.div_ceil(nt).div_ceil(6) * 6).clamp(6, MC_CTC_MAX)
     };
 
-    if !use_avx2 {
-        for s in scratch.iter_mut().take(nt) {
-            s.buf_a.ensure_len(c_dict);
-        }
-    }
-
     let tiles = total_t.div_ceil(mc_ctc);
-    let hidden_addr = hidden.as_ptr() as usize;
     let cls_addr = out_classes.as_mut_ptr() as usize;
     let prob_addr = out_probs.as_mut_ptr() as usize;
-    let scratch_ptrs: Vec<usize> = if !use_avx2 {
-        scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect()
-    } else {
-        Vec::new()
-    };
 
-    pool.par_for(tiles, |tid, ti| {
+    pool.par_for_with(scratch, tiles, |sc, ti| {
+        if cancel.is_cancelled() {
+            return;
+        }
         let m0 = ti * mc_ctc;
         let rm = (total_t - m0).min(mc_ctc);
-        let a_ptr = unsafe { (hidden_addr as *const f32).add(m0 * w_ctc.k) };
+        let a_ptr = hidden[m0 * w_ctc.k..].as_ptr();
         let cls_out = unsafe { std::slice::from_raw_parts_mut((cls_addr as *mut u32).add(m0), rm) };
         let prob_out = unsafe { std::slice::from_raw_parts_mut((prob_addr as *mut f32).add(m0), rm) };
 
@@ -3855,7 +3400,8 @@ pub(crate) fn ctc_argmax_cond_softmax(
             }
             return;
         }
-        let row_buf = scratch_ptrs[tid] as *mut f32;
+        sc.buf_a.ensure_len(c_dict);
+        let row_buf = sc.buf_a.as_mut_ptr();
         unsafe {
             ctc_tile_scalar(a_ptr, w_ctc, bias, rm, row_buf, &is_line_start[m0..m0 + rm], cls_out, prob_out);
         }
@@ -3948,8 +3494,8 @@ unsafe fn ctc_update_rows_16_avx2(
             argmax[dr] = new_arg;
         }
         let vm = _mm256_set1_ps(max_vals[dr]);
-        let e0 = unsafe { avx2_exp_ps(_mm256_sub_ps(v0, vm)) };
-        let e1 = unsafe { avx2_exp_ps(_mm256_sub_ps(v1, vm)) };
+        let e0 = unsafe { exp_avx2::<true>(_mm256_sub_ps(v0, vm)) };
+        let e1 = unsafe { exp_avx2::<true>(_mm256_sub_ps(v1, vm)) };
         sum_exp[dr] += unsafe { hsum256_ps(_mm256_add_ps(e0, e1)) };
     }
 }

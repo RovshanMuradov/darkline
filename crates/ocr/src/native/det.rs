@@ -9,14 +9,14 @@
 use crate::image::ResizePlan;
 use crate::native::blocks::{
     match_add_pair, match_backbone_block, match_conv, match_relu, match_se, match_stem_v6,
-    matvec_packed, pack_dense_conv, BackboneBlock, Cursor, DenseConv, SeBlock, StemV6,
+    matvec_packed, pack_dense_conv, BackboneBlock, Cursor, DenseConv, SeBlock, StemV6, GAP_CHANNELS,
 };
 use crate::native::conv::{
     compute_dw_gap_exact, compute_fused_lat_dw_gap_exact, conv_dense_row, dw_then_pw_se_fused,
     fused_lat_up2_pan_head, lateral_se_plus_up2_fused, DualConvTranspose, DwWeights,
 };
-use crate::native::gemm::{gemm_packed_par, Activation, Epilogue, PackedB, PanelWidth};
-use crate::native::onnx::parse_onnx;
+use crate::native::gemm::{gemm_packed, Activation, Epilogue, Output, PackedB, PanelWidth};
+use crate::native::onnx::{parse_onnx, Node};
 use crate::native::pool::{AlignedBuf, DetArena, EnginePool};
 use crate::ImageRef;
 
@@ -68,7 +68,7 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
 
     let mut c = Cursor::new(&graph);
     let (stem, mut cur_name) = match_stem_v6(&mut c, &graph.inputs[0])?;
-    let mut cur_c = stem.conv4.oc;
+    let mut cur_c = stem.conv4.w.n;
 
     // 4 stages: stage 0 has 2 blocks (Res, Res); stage 1 has 3 (Down, Res, Res);
     // stage 2 has 5 (Down, Res, Res, Res, Res); stage 3 has 3 (Down, Res, Res).
@@ -117,7 +117,7 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
     let mut fpn_c = 0usize;
     for (idx, tap_idx) in [3usize, 2, 1, 0].into_iter().enumerate() {
         let rc = match_conv(&mut c, &stage_taps[tap_idx], false)?;
-        if rc.is_dw || rc.kh != 1 || rc.kw != 1 || rc.bias.is_some() || rc.ic != stage_c[tap_idx] {
+        if rc.is_dw || rc.kh != 1 || rc.kw != 1 || rc.bias.is_some() || rc.ic != stage_c[tap_idx] || rc.oc > 256 {
             return None;
         }
         if idx == 0 {
@@ -149,14 +149,14 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
         if !dw_raw.is_dw || dw_raw.sh != 1 || dw_raw.sw != 1 || dw_raw.kh != dw_raw.kw || dw_raw.ic != fpn_c {
             return None;
         }
-        if dw_raw.pad_top != dw_raw.kh / 2 || dw_raw.pad_left != dw_raw.kw / 2 {
+        if !matches!(dw_raw.kh, 1 | 3 | 5 | 7) {
             return None;
         }
         let pad = dw_raw.pad_top;
         let dw = DwWeights::from_oihw(&dw_raw.w, dw_raw.bias.as_deref(), fpn_c, dw_raw.kh, dw_raw.kw);
 
         let pw_raw = match_conv(&mut c, &dw_raw.out_name, false)?;
-        if pw_raw.is_dw || pw_raw.kh != 1 || pw_raw.kw != 1 || pw_raw.bias.is_some() || pw_raw.ic != fpn_c {
+        if pw_raw.is_dw || pw_raw.kh != 1 || pw_raw.kw != 1 || pw_raw.bias.is_some() || pw_raw.ic != fpn_c || pw_raw.oc > 128 {
             return None;
         }
         if i == 0 {
@@ -195,16 +195,7 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
     let head_conv = pack_dense_conv(hc_raw)?;
 
     // Dual ConvTranspose 2x2 s2
-    let ct1 = c.next_op("ConvTranspose")?;
-    if ct1.inputs.len() < 2
-        || ct1.inputs[0] != hc_relu
-        || ct1.attr_ints("kernel_shape") != Some(&[2, 2])
-        || ct1.attr_ints("strides") != Some(&[2, 2])
-        || ct1.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]) != [0, 0, 0, 0]
-        || ct1.attr_i("group").unwrap_or(1) != 1
-    {
-        return None;
-    }
+    let ct1 = match_conv_transpose(&mut c, &hc_relu)?;
     let (ct1_d, ct1_w) = c.init_f32(&ct1.inputs[1])?;
     if ct1_d != [c_head, c_head, 2, 2] {
         return None;
@@ -219,16 +210,7 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
     }
     let ct1_relu = match_relu(&mut c, &ct1_add.outputs[0])?;
 
-    let ct2 = c.next_op("ConvTranspose")?;
-    if ct2.inputs.len() < 2
-        || ct2.inputs[0] != ct1_relu
-        || ct2.attr_ints("kernel_shape") != Some(&[2, 2])
-        || ct2.attr_ints("strides") != Some(&[2, 2])
-        || ct2.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]) != [0, 0, 0, 0]
-        || ct2.attr_i("group").unwrap_or(1) != 1
-    {
-        return None;
-    }
+    let ct2 = match_conv_transpose(&mut c, &ct1_relu)?;
     let (ct2_d, ct2_w) = c.init_f32(&ct2.inputs[1])?;
     if ct2_d != [c_head, 1, 2, 2] {
         return None;
@@ -261,6 +243,24 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
     })
 }
 
+fn match_conv_transpose<'a>(c: &mut Cursor<'a>, expected_in: &str) -> Option<&'a Node> {
+    let n = c.next_op("ConvTranspose")?;
+    if n.inputs.len() != 2
+        || n.inputs[0] != expected_in
+        || n.attr_ints("kernel_shape") != Some(&[2, 2])
+        || n.attr_ints("strides") != Some(&[2, 2])
+        || n.attr_i("group").unwrap_or(1) != 1
+        || n.attr_ints("dilations").unwrap_or(&[1, 1]) != [1, 1]
+        || n.attr_s("auto_pad").unwrap_or("NOTSET") != "NOTSET"
+        || n.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4]
+        || n.attr_ints("output_padding").unwrap_or(&[0, 0]) != [0, 0]
+        || n.attrs.contains_key("output_shape")
+    {
+        return None;
+    }
+    Some(n)
+}
+
 fn match_resize_nearest(c: &mut Cursor<'_>, expected_in: &str, scale: f32) -> Option<String> {
     let n = c.next_op("Resize")?;
     if n.inputs.len() < 3
@@ -272,7 +272,7 @@ fn match_resize_nearest(c: &mut Cursor<'_>, expected_in: &str, scale: f32) -> Op
         return None;
     }
     let (_, sc) = c.init_f32(&n.inputs[2])?;
-    if sc.len() != 4 || (sc[0] - 1.0).abs() > 1e-5 || (sc[1] - 1.0).abs() > 1e-5 || (sc[2] - scale).abs() > 1e-5 || (sc[3] - scale).abs() > 1e-5 {
+    if sc != [1.0, 1.0, scale, scale] {
         return None;
     }
     Some(n.outputs[0].clone())
@@ -283,13 +283,13 @@ impl NativeDetModel {
     /// at resized dimensions `h x w` (multiples of 32), writing the `[h * w]` probability map
     /// into lifetime-aliased `arena.p2` and returning it.
     pub fn run<'a>(&self, pool: &EnginePool, img: ImageRef<'_>, h: usize, w: usize, arena: &'a mut DetArena) -> &'a [f32] {
-        debug_assert!(h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32));
+        assert!(h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32));
         let nt = pool.num_threads();
         arena.ensure_scratch(nt);
 
         let h4 = h / 4;
         let w4 = w / 4;
-        let c1 = self.stem.conv4.oc;
+        let c1 = self.stem.conv4.w.n;
 
         // 1. Zero-`rgb` rolling-ring stem (`STRIP_H4 = 16`) -> writes into `arena.p2` when stage 0
         //    has even block count (else `arena.a`) so stage 0 lands in `arena.p2` with ZERO swaps!
@@ -301,11 +301,9 @@ impl NativeDetModel {
             const STRIP_H4: usize = 16;
             let plan = ResizePlan::new(img.width(), img.height(), w, h);
             let n_strips = h4.div_ceil(STRIP_H4);
-            let scratch_ptrs: Vec<usize> = arena.scratch.iter_mut().take(nt).map(|s| s as *mut _ as usize).collect();
-            pool.par_for(n_strips, |tid, si| {
+            pool.par_for_with(&mut arena.scratch, n_strips, |scratch, si| {
                 let y4_0 = si * STRIP_H4;
                 let y4_1 = (y4_0 + STRIP_H4).min(h4);
-                let scratch = unsafe { &mut *(scratch_ptrs[tid] as *mut crate::native::pool::ThreadScratch) };
                 unsafe {
                     self.stem.run_strip_from_image(
                         img,
@@ -324,10 +322,7 @@ impl NativeDetModel {
 
         // 2. Backbone stages 0..4 (ZERO `std::mem::swap` -> `p2..p5` NEVER bloat to `arena.a` size,
         //    and non-SE blocks run fused `DW 3x3 -> FFN` without ever touching `arena.b`!).
-        let mut cur_h = h4;
-        let mut cur_w = w4;
-        let mut stage_hw = [(0usize, 0usize); 4];
-        let mut stage_gaps = [[0.0f32; 512]; 4];
+        let mut stage_gaps = [[0.0f32; GAP_CHANNELS]; 4];
 
         // Stage 0 -> arena.p2
         let (h0, w0) = run_stage_blocks(
@@ -336,15 +331,11 @@ impl NativeDetModel {
             &mut arena.a,
             &mut arena.b,
             &mut arena.p2,
-            s0_starts_in_tap,
-            cur_h,
-            cur_w,
+            h4,
+            w4,
             &mut stage_gaps[0][..self.stage_c[0]],
             &mut arena.scratch,
         );
-        stage_hw[0] = (h0, w0);
-        cur_h = h0;
-        cur_w = w0;
 
         // Stage 1 (starts from arena.p2) -> arena.p3
         let (h1, w1) = run_stage_from_tap(
@@ -354,14 +345,11 @@ impl NativeDetModel {
             &mut arena.a,
             &mut arena.b,
             &mut arena.p3,
-            cur_h,
-            cur_w,
+            h0,
+            w0,
             &mut stage_gaps[1][..self.stage_c[1]],
             &mut arena.scratch,
         );
-        stage_hw[1] = (h1, w1);
-        cur_h = h1;
-        cur_w = w1;
 
         // Stage 2 (starts from arena.p3) -> arena.p4
         let (h2, w2) = run_stage_from_tap(
@@ -371,14 +359,11 @@ impl NativeDetModel {
             &mut arena.a,
             &mut arena.b,
             &mut arena.p4,
-            cur_h,
-            cur_w,
+            h1,
+            w1,
             &mut stage_gaps[2][..self.stage_c[2]],
             &mut arena.scratch,
         );
-        stage_hw[2] = (h2, w2);
-        cur_h = h2;
-        cur_w = w2;
 
         // Stage 3 (starts from arena.p4) -> arena.p5
         let (h3, w3) = run_stage_from_tap(
@@ -388,12 +373,11 @@ impl NativeDetModel {
             &mut arena.a,
             &mut arena.b,
             &mut arena.p5,
-            cur_h,
-            cur_w,
+            h2,
+            w2,
             &mut stage_gaps[3][..self.stage_c[3]],
             &mut arena.scratch,
         );
-        stage_hw[3] = (h3, w3);
 
         // 3. Lifetime-Aliased LKPAN Top-Down + PAN Heads (P5 -> P4 -> P3 -> P2):
         //    Once a level's lateral consumes `p_k`, `p_k` is dead and immediately receives `pan_k`
@@ -401,13 +385,12 @@ impl NativeDetModel {
         let c_head = self.c_head;
 
         // Level 5 (stage 3): p5 -> out5 in arena.b -> pan5 in arena.p5
-        let (h_s3, w_s3) = stage_hw[3];
         run_fpn_lateral(
             pool,
             &self.laterals[0],
             arena.p5.as_slice(),
             &stage_gaps[3][..self.stage_c[3]],
-            h_s3 * w_s3,
+            h3 * w3,
             &mut arena.scaled_lat,
             &mut arena.b,
         );
@@ -415,25 +398,24 @@ impl NativeDetModel {
             pool,
             &self.pan_heads[0],
             arena.b.as_slice(),
-            h_s3,
-            w_s3,
+            h3,
+            w3,
             &mut arena.scaled_pw,
             &mut arena.p5,
             &mut arena.scratch,
         );
 
         // Level 4 (stage 2): p4 + up2(out5=b) -> out4 in arena.a -> pan4 in arena.p4
-        let (h_s2, w_s2) = stage_hw[2];
         run_fpn_lateral_up2(
             pool,
             &self.laterals[1],
             arena.p4.as_slice(),
             &stage_gaps[2][..self.stage_c[2]],
-            h_s2,
-            w_s2,
+            h2,
+            w2,
             arena.b.as_slice(),
-            h_s3,
-            w_s3,
+            h3,
+            w3,
             &mut arena.scaled_lat,
             &mut arena.a,
             &mut arena.scratch,
@@ -442,25 +424,24 @@ impl NativeDetModel {
             pool,
             &self.pan_heads[1],
             arena.a.as_slice(),
-            h_s2,
-            w_s2,
+            h2,
+            w2,
             &mut arena.scaled_pw,
             &mut arena.p4,
             &mut arena.scratch,
         );
 
         // Level 3 (stage 1): p3 + up2(out4=a) -> out3 in arena.b -> pan3 in arena.p3
-        let (h_s1, w_s1) = stage_hw[1];
         run_fpn_lateral_up2(
             pool,
             &self.laterals[2],
             arena.p3.as_slice(),
             &stage_gaps[1][..self.stage_c[1]],
-            h_s1,
-            w_s1,
+            h1,
+            w1,
             arena.a.as_slice(),
-            h_s2,
-            w_s2,
+            h2,
+            w2,
             &mut arena.scaled_lat,
             &mut arena.b,
             &mut arena.scratch,
@@ -469,26 +450,25 @@ impl NativeDetModel {
             pool,
             &self.pan_heads[2],
             arena.b.as_slice(),
-            h_s1,
-            w_s1,
+            h1,
+            w1,
             &mut arena.scaled_pw,
             &mut arena.p3,
             &mut arena.scratch,
         );
 
         // Level 2 (stage 0): fused rolling-ring lat[3](p2) + up2(out3=b) -> pan2 in arena.a!
-        let (h_s0, w_s0) = stage_hw[0];
         run_fpn_level2_fused(
             pool,
             &self.laterals[3],
             &self.pan_heads[3],
             arena.p2.as_slice(),
             &stage_gaps[0][..self.stage_c[0]],
-            h_s0,
-            w_s0,
+            h0,
+            w0,
             arena.b.as_slice(),
-            h_s1,
-            w_s1,
+            h1,
+            w1,
             &mut arena.scaled_lat,
             &mut arena.scaled_pw,
             &mut arena.a,
@@ -508,17 +488,15 @@ impl NativeDetModel {
             let p3 = arena.p3.as_ptr() as usize;
             let p2 = arena.a.as_ptr() as usize;
             let prob_addr = arena.p2.as_mut_ptr() as usize;
-            let scratch_ptrs: Vec<usize> = arena.scratch.iter_mut().take(nt).map(|s| s as *mut _ as usize).collect();
             let epi_hc = Epilogue::bias_act(self.head_conv.bias.as_ref().map(|b| b.as_slice()), Activation::Relu);
 
-            pool.par_for(n_strips, |tid, si| {
+            pool.par_for_with(&mut arena.scratch, n_strips, |sc, si| {
                 let y4_0 = si * STRIP_H4;
                 let y4_1 = (y4_0 + STRIP_H4).min(h4);
                 let cy_start = y4_0.saturating_sub(1);
                 let cy_end = (y4_1 + 1).min(h4);
                 let cy_rows = cy_end - cy_start;
 
-                let sc = unsafe { &mut *(scratch_ptrs[tid] as *mut crate::native::pool::ThreadScratch) };
                 sc.buf_a.ensure_len(cy_rows * w4 * cat_c);
                 sc.buf_b.ensure_len(w4 * c_head);
                 sc.buf_c.ensure_len(w4 * 4 * c_head);
@@ -531,52 +509,34 @@ impl NativeDetModel {
                 let p2_ptr = p2 as *const f32;
                 for cy in cy_start..cy_end {
                     let row_dst = unsafe { cat_ptr.add((cy - cy_start) * w4 * cat_c) };
-                    let y5 = (cy / 8).min(h_s3 - 1);
-                    let y4 = (cy / 4).min(h_s2 - 1);
-                    let y3 = (cy / 2).min(h_s1 - 1);
-                    let r5 = unsafe { p5_ptr.add(y5 * w_s3 * c_head) };
-                    let r4 = unsafe { p4_ptr.add(y4 * w_s2 * c_head) };
-                    let r3 = unsafe { p3_ptr.add(y3 * w_s1 * c_head) };
+                    let y5 = (cy / 8).min(h3 - 1);
+                    let y4 = (cy / 4).min(h2 - 1);
+                    let y3 = (cy / 2).min(h1 - 1);
+                    let r5 = unsafe { p5_ptr.add(y5 * w3 * c_head) };
+                    let r4 = unsafe { p4_ptr.add(y4 * w2 * c_head) };
+                    let r3 = unsafe { p3_ptr.add(y3 * w1 * c_head) };
                     let r2 = unsafe { p2_ptr.add(cy * w4 * c_head) };
-                    if c_head == 24 {
-                        for x in 0..w4 {
-                            let d = unsafe { row_dst.add(x * 96) };
-                            let x5 = (x >> 3).min(w_s3 - 1);
-                            let x4 = (x >> 2).min(w_s2 - 1);
-                            let x3 = (x >> 1).min(w_s1 - 1);
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(r5.add(x5 * 24), d, 24);
-                                std::ptr::copy_nonoverlapping(r4.add(x4 * 24), d.add(24), 24);
-                                std::ptr::copy_nonoverlapping(r3.add(x3 * 24), d.add(48), 24);
-                                std::ptr::copy_nonoverlapping(r2.add(x * 24), d.add(72), 24);
+                    macro_rules! concat_row {
+                        ($channels:expr) => {{
+                            let c = $channels;
+                            for x in 0..w4 {
+                                let x5 = (x >> 3).min(w3 - 1);
+                                let x4 = (x >> 2).min(w2 - 1);
+                                let x3 = (x >> 1).min(w1 - 1);
+                                unsafe {
+                                    let d = row_dst.add(x * 4 * c);
+                                    std::ptr::copy_nonoverlapping(r5.add(x5 * c), d, c);
+                                    std::ptr::copy_nonoverlapping(r4.add(x4 * c), d.add(c), c);
+                                    std::ptr::copy_nonoverlapping(r3.add(x3 * c), d.add(2 * c), c);
+                                    std::ptr::copy_nonoverlapping(r2.add(x * c), d.add(3 * c), c);
+                                }
                             }
-                        }
-                    } else if c_head == 16 {
-                        for x in 0..w4 {
-                            let d = unsafe { row_dst.add(x * 64) };
-                            let x5 = (x >> 3).min(w_s3 - 1);
-                            let x4 = (x >> 2).min(w_s2 - 1);
-                            let x3 = (x >> 1).min(w_s1 - 1);
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(r5.add(x5 * 16), d, 16);
-                                std::ptr::copy_nonoverlapping(r4.add(x4 * 16), d.add(16), 16);
-                                std::ptr::copy_nonoverlapping(r3.add(x3 * 16), d.add(32), 16);
-                                std::ptr::copy_nonoverlapping(r2.add(x * 16), d.add(48), 16);
-                            }
-                        }
-                    } else {
-                        for x in 0..w4 {
-                            let d = unsafe { row_dst.add(x * cat_c) };
-                            let x5 = (x >> 3).min(w_s3 - 1);
-                            let x4 = (x >> 2).min(w_s2 - 1);
-                            let x3 = (x >> 1).min(w_s1 - 1);
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(r5.add(x5 * c_head), d, c_head);
-                                std::ptr::copy_nonoverlapping(r4.add(x4 * c_head), d.add(c_head), c_head);
-                                std::ptr::copy_nonoverlapping(r3.add(x3 * c_head), d.add(2 * c_head), c_head);
-                                std::ptr::copy_nonoverlapping(r2.add(x * c_head), d.add(3 * c_head), c_head);
-                            }
-                        }
+                        }};
+                    }
+                    match c_head {
+                        24 => concat_row!(24),
+                        16 => concat_row!(16),
+                        _ => concat_row!(c_head),
                     }
                 }
 
@@ -624,13 +584,12 @@ fn run_stage_blocks(
     cur_in: &mut AlignedBuf,
     mid: &mut AlignedBuf,
     tap_out: &mut AlignedBuf,
-    mut use_tap_as_in: bool,
     mut h: usize,
     mut w: usize,
     gap_out: &mut [f32],
     scratch: &mut [crate::native::pool::ThreadScratch],
 ) -> (usize, usize) {
-    debug_assert_eq!(use_tap_as_in, blocks.len().is_multiple_of(2));
+    let mut use_tap_as_in = blocks.len().is_multiple_of(2);
     let last = blocks.len() - 1;
     for (i, blk) in blocks.iter().enumerate() {
         let gap = if i == last { Some(&mut *gap_out) } else { None };
@@ -662,14 +621,20 @@ fn run_stage_from_tap(
     if blocks.len() == 1 {
         return blocks[0].run_par(pool, prev_tap.as_slice(), h, w, buf_b, tap_out, Some(gap_out), scratch);
     }
-    let rem_even = (blocks.len() - 1).is_multiple_of(2);
-    if rem_even {
-        let (h1, w1) = blocks[0].run_par(pool, prev_tap.as_slice(), h, w, buf_b, tap_out, None, scratch);
-        run_stage_blocks(pool, &blocks[1..], buf_a, buf_b, tap_out, true, h1, w1, gap_out, scratch)
-    } else {
-        let (h1, w1) = blocks[0].run_par(pool, prev_tap.as_slice(), h, w, buf_b, buf_a, None, scratch);
-        run_stage_blocks(pool, &blocks[1..], buf_a, buf_b, tap_out, false, h1, w1, gap_out, scratch)
-    }
+    let remaining = &blocks[1..];
+    let first_out = if remaining.len().is_multiple_of(2) { &mut *tap_out } else { &mut *buf_a };
+    let (h1, w1) = blocks[0].run_par(pool, prev_tap.as_slice(), h, w, buf_b, first_out, None, scratch);
+    run_stage_blocks(pool, remaining, buf_a, buf_b, tap_out, h1, w1, gap_out, scratch)
+}
+
+// Bias-free projections let us compute GAP(W @ X) as W @ GAP(X).
+#[inline]
+fn scale_additive_se<const N: usize>(gap_in: &[f32], w: &PackedB, se: &SeBlock, scaled_w: &mut PackedB) {
+    let mut gap_y = [0.0f32; N];
+    let mut scale = [0.0f32; N];
+    matvec_packed(gap_in, w, &mut gap_y[..w.n]);
+    se.eval(&gap_y[..w.n], &mut scale[..w.n], true); // 1.0 + HardSigmoid(...)
+    w.scale_cols_into(&scale[..w.n], scaled_w);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,22 +649,8 @@ fn run_fpn_lateral(
 ) {
     let fpn_c = lat.w.n;
     out.ensure_len(m * fpn_c);
-    // Exact hoisting: GAP(W @ X) = W @ GAP(X) because lateral 1x1 conv has no bias!
-    let mut gap_y = [0.0f32; 256];
-    let mut scale = [0.0f32; 256];
-    matvec_packed(gap_in, &lat.w, &mut gap_y[..fpn_c]);
-    lat.se.eval(&gap_y[..fpn_c], &mut scale[..fpn_c], true); // 1.0 + HardSigmoid(...)
-    lat.w.scale_cols_into(&scale[..fpn_c], scaled_w);
-    gemm_packed_par(
-        pool,
-        inp,
-        scaled_w.k,
-        scaled_w,
-        out.as_mut_slice(),
-        fpn_c,
-        m,
-        Epilogue::bias_act(None, Activation::None),
-    );
+    scale_additive_se::<256>(gap_in, &lat.w, &lat.se, scaled_w);
+    gemm_packed(Some(pool), inp, scaled_w, out.as_mut_slice(), m, Output::Write(None, Activation::None));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,11 +670,7 @@ fn run_fpn_lateral_up2(
 ) {
     let fpn_c = lat.w.n;
     out.ensure_len(fh * fw * fpn_c);
-    let mut gap_y = [0.0f32; 256];
-    let mut scale = [0.0f32; 256];
-    matvec_packed(gap_in, &lat.w, &mut gap_y[..fpn_c]);
-    lat.se.eval(&gap_y[..fpn_c], &mut scale[..fpn_c], true);
-    lat.w.scale_cols_into(&scale[..fpn_c], scaled_w);
+    scale_additive_se::<256>(gap_in, &lat.w, &lat.se, scaled_w);
     lateral_se_plus_up2_fused(pool, inp, fh, fw, scaled_w, None, coarse, ch, cw, out.as_mut_slice(), scratch);
 }
 
@@ -745,11 +692,7 @@ fn run_pan_head_fused(
     let mut gap_dw = [0.0f32; 256];
     compute_dw_gap_exact(pool, inp, h, w, &head.dw, head.pad, &mut gap_dw[..fpn_c], scratch);
 
-    let mut gap_y = [0.0f32; 128];
-    let mut scale = [0.0f32; 128];
-    matvec_packed(&gap_dw[..fpn_c], &head.pw, &mut gap_y[..c_head]);
-    head.se.eval(&gap_y[..c_head], &mut scale[..c_head], true);
-    head.pw.scale_cols_into(&scale[..c_head], scaled_pw);
+    scale_additive_se::<128>(&gap_dw[..fpn_c], &head.pw, &head.se, scaled_pw);
 
     dw_then_pw_se_fused(pool, inp, h, w, &head.dw, head.pad, scaled_pw, None, out.as_mut_slice(), scratch);
 }
@@ -776,11 +719,7 @@ fn run_fpn_level2_fused(
     pan2_out.ensure_len(h0 * w0 * c_head);
 
     // 1. Pre-scale lateral[3] weights by SE_lat(GAP(p2) @ W_lat).
-    let mut gap_lat = [0.0f32; 256];
-    let mut se_lat = [0.0f32; 256];
-    matvec_packed(gap_p2, &lat.w, &mut gap_lat[..fpn_c]);
-    lat.se.eval(&gap_lat[..fpn_c], &mut se_lat[..fpn_c], true);
-    lat.w.scale_cols_into(&se_lat[..fpn_c], scaled_lat);
+    scale_additive_se::<256>(gap_p2, &lat.w, &lat.se, scaled_lat);
 
     // 2. Compute exact GAP(DW(p2 @ W_lat_scaled + up2(out3))) algebraically without materializing out2!
     let mut gap_dw = [0.0f32; 256];
@@ -800,11 +739,7 @@ fn run_fpn_level2_fused(
     );
 
     // 3. Pre-scale pan_head[3].pw by SE_pan(GAP_dw @ W_pw).
-    let mut gap_y = [0.0f32; 128];
-    let mut se_pan = [0.0f32; 128];
-    matvec_packed(&gap_dw[..fpn_c], &head.pw, &mut gap_y[..c_head]);
-    head.se.eval(&gap_y[..c_head], &mut se_pan[..c_head], true);
-    head.pw.scale_cols_into(&se_pan[..c_head], scaled_pw);
+    scale_additive_se::<128>(&gap_dw[..fpn_c], &head.pw, &head.se, scaled_pw);
 
     // 4. Stream out2 through L2-resident kh-row ring buffer directly into DW -> PW_scaled -> pan2!
     fused_lat_up2_pan_head(

@@ -173,6 +173,125 @@ pub(crate) static GELU_CONSTS: GeluConsts = GeluConsts {
 #[repr(C, align(32))]
 struct Aligned32F32([f32; 32]);
 
+// ymm0..3 hold |x|, ymm14/15 the saturation limit and absolute mask. The fused
+// GEMM reuses a3 for the clamped magnitudes; buf holds x. Results land in ymm4..7.
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_gelu_4x8 {
+    () => {
+        "vminps ymm0, ymm0, ymm14\n\
+             vminps ymm1, ymm1, ymm14\n\
+             vminps ymm2, ymm2, ymm14\n\
+             vminps ymm3, ymm3, ymm14\n\
+             vmovaps [{a3} + 0],  ymm0\n\
+             vmovaps [{a3} + 32], ymm1\n\
+             vmovaps [{a3} + 64], ymm2\n\
+             vmovaps [{a3} + 96], ymm3\n\
+             vmulps ymm0, ymm0, ymm0\n\
+             vmulps ymm1, ymm1, ymm1\n\
+             vmulps ymm2, ymm2, ymm2\n\
+             vmulps ymm3, ymm3, ymm3\n\
+             vbroadcastss ymm4,  dword ptr [{c} + 16]\n\
+             vbroadcastss ymm12, dword ptr [{c} + 20]\n\
+             vbroadcastss ymm8,  dword ptr [{c} + 40]\n\
+             vbroadcastss ymm13, dword ptr [{c} + 44]\n\
+             vmovaps ymm5, ymm4\n\
+             vmovaps ymm6, ymm4\n\
+             vmovaps ymm7, ymm4\n\
+             vmovaps ymm9, ymm8\n\
+             vmovaps ymm10, ymm8\n\
+             vmovaps ymm11, ymm8\n\
+             vfmadd213ps ymm4,  ymm0, ymm12\n\
+             vfmadd213ps ymm5,  ymm1, ymm12\n\
+             vfmadd213ps ymm6,  ymm2, ymm12\n\
+             vfmadd213ps ymm7,  ymm3, ymm12\n\
+             vfmadd213ps ymm8,  ymm0, ymm13\n\
+             vfmadd213ps ymm9,  ymm1, ymm13\n\
+             vfmadd213ps ymm10, ymm2, ymm13\n\
+             vfmadd213ps ymm11, ymm3, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 24]\n\
+             vbroadcastss ymm13, dword ptr [{c} + 48]\n\
+             vfmadd213ps ymm4,  ymm0, ymm12\n\
+             vfmadd213ps ymm5,  ymm1, ymm12\n\
+             vfmadd213ps ymm6,  ymm2, ymm12\n\
+             vfmadd213ps ymm7,  ymm3, ymm12\n\
+             vfmadd213ps ymm8,  ymm0, ymm13\n\
+             vfmadd213ps ymm9,  ymm1, ymm13\n\
+             vfmadd213ps ymm10, ymm2, ymm13\n\
+             vfmadd213ps ymm11, ymm3, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 28]\n\
+             vbroadcastss ymm13, dword ptr [{c} + 52]\n\
+             vfmadd213ps ymm4,  ymm0, ymm12\n\
+             vfmadd213ps ymm5,  ymm1, ymm12\n\
+             vfmadd213ps ymm6,  ymm2, ymm12\n\
+             vfmadd213ps ymm7,  ymm3, ymm12\n\
+             vfmadd213ps ymm8,  ymm0, ymm13\n\
+             vfmadd213ps ymm9,  ymm1, ymm13\n\
+             vfmadd213ps ymm10, ymm2, ymm13\n\
+             vfmadd213ps ymm11, ymm3, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 32]\n\
+             vbroadcastss ymm13, dword ptr [{c} + 56]\n\
+             vfmadd213ps ymm4,  ymm0, ymm12\n\
+             vfmadd213ps ymm5,  ymm1, ymm12\n\
+             vfmadd213ps ymm6,  ymm2, ymm12\n\
+             vfmadd213ps ymm7,  ymm3, ymm12\n\
+             vfmadd213ps ymm8,  ymm0, ymm13\n\
+             vfmadd213ps ymm9,  ymm1, ymm13\n\
+             vfmadd213ps ymm10, ymm2, ymm13\n\
+             vfmadd213ps ymm11, ymm3, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 36]\n\
+             vbroadcastss ymm13, dword ptr [{c} + 60]\n\
+             vfmadd213ps ymm4,  ymm0, ymm12\n\
+             vfmadd213ps ymm5,  ymm1, ymm12\n\
+             vfmadd213ps ymm6,  ymm2, ymm12\n\
+             vfmadd213ps ymm7,  ymm3, ymm12\n\
+             vfmadd213ps ymm8,  ymm0, ymm13\n\
+             vfmadd213ps ymm9,  ymm1, ymm13\n\
+             vfmadd213ps ymm10, ymm2, ymm13\n\
+             vfmadd213ps ymm11, ymm3, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 12]\n\
+             vrcpps ymm0, ymm8\n\
+             vrcpps ymm1, ymm9\n\
+             vrcpps ymm2, ymm10\n\
+             vrcpps ymm3, ymm11\n\
+             vfnmadd213ps ymm8,  ymm0, ymm12\n\
+             vfnmadd213ps ymm9,  ymm1, ymm12\n\
+             vfnmadd213ps ymm10, ymm2, ymm12\n\
+             vfnmadd213ps ymm11, ymm3, ymm12\n\
+             vmulps ymm0, ymm0, ymm8\n\
+             vmulps ymm1, ymm1, ymm9\n\
+             vmulps ymm2, ymm2, ymm10\n\
+             vmulps ymm3, ymm3, ymm11\n\
+             vmulps ymm4, ymm4, ymm0\n\
+             vmulps ymm5, ymm5, ymm1\n\
+             vmulps ymm6, ymm6, ymm2\n\
+             vmulps ymm7, ymm7, ymm3\n\
+             vmulps ymm4, ymm4, ymmword ptr [{a3} + 0]\n\
+             vmulps ymm5, ymm5, ymmword ptr [{a3} + 32]\n\
+             vmulps ymm6, ymm6, ymmword ptr [{a3} + 64]\n\
+             vmulps ymm7, ymm7, ymmword ptr [{a3} + 96]\n\
+             vminps ymm4, ymm4, ymm13\n\
+             vminps ymm5, ymm5, ymm13\n\
+             vminps ymm6, ymm6, ymm13\n\
+             vminps ymm7, ymm7, ymm13\n\
+             vbroadcastss ymm12, dword ptr [{c} + 0]\n\
+             vmulps ymm8,  ymm12, ymmword ptr [{buf} + 0]\n\
+             vmulps ymm9,  ymm12, ymmword ptr [{buf} + 32]\n\
+             vmulps ymm10, ymm12, ymmword ptr [{buf} + 64]\n\
+             vmulps ymm11, ymm12, ymmword ptr [{buf} + 96]\n\
+             vandps ymm0,  ymm8,  ymm15\n\
+             vandps ymm1,  ymm9,  ymm15\n\
+             vandps ymm2,  ymm10, ymm15\n\
+             vandps ymm3,  ymm11, ymm15\n\
+             vfmadd213ps ymm4, ymm0, ymm8\n\
+             vfmadd213ps ymm5, ymm1, ymm9\n\
+             vfmadd213ps ymm6, ymm2, ymm10\n\
+             vfmadd213ps ymm7, ymm3, ymm11\n"
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) use asm_gelu_4x8;
+
 /// True 8-chain zero-spill inline-ASM 4-vector GELU (`32` aligned floats in-place):
 /// folds `1/sqrt(2)` directly into `P_x(x^2)/Q_x(x^2)`, pins `abs_mask` in `ymm15`, and keeps
 /// `t0..3` (`ymm0..3`), `n0..3` (`ymm4..7`), and `d0..3` (`ymm8..11`) live across all 5 Horner
@@ -188,133 +307,18 @@ pub(crate) unsafe fn avx2_gelu_32_inplace_asm(buf: *mut f32) {
         core::arch::asm!(
             "vbroadcastss ymm15, dword ptr [{c} + 4]",
             "vbroadcastss ymm14, dword ptr [{c} + 8]",
-            "vandps ymm0, ymm15, ymmword ptr [{x} + 0]",
-            "vandps ymm1, ymm15, ymmword ptr [{x} + 32]",
-            "vandps ymm2, ymm15, ymmword ptr [{x} + 64]",
-            "vandps ymm3, ymm15, ymmword ptr [{x} + 96]",
-            "vminps ymm0, ymm0, ymm14",
-            "vminps ymm1, ymm1, ymm14",
-            "vminps ymm2, ymm2, ymm14",
-            "vminps ymm3, ymm3, ymm14",
-            "vmovaps [{ax} + 0],  ymm0",
-            "vmovaps [{ax} + 32], ymm1",
-            "vmovaps [{ax} + 64], ymm2",
-            "vmovaps [{ax} + 96], ymm3",
-            "vmulps ymm0, ymm0, ymm0",
-            "vmulps ymm1, ymm1, ymm1",
-            "vmulps ymm2, ymm2, ymm2",
-            "vmulps ymm3, ymm3, ymm3",
+            "vandps ymm0, ymm15, ymmword ptr [{buf} + 0]",
+            "vandps ymm1, ymm15, ymmword ptr [{buf} + 32]",
+            "vandps ymm2, ymm15, ymmword ptr [{buf} + 64]",
+            "vandps ymm3, ymm15, ymmword ptr [{buf} + 96]",
+            asm_gelu_4x8!(),
+            "vmovaps [{buf} + 0],  ymm4",
+            "vmovaps [{buf} + 32], ymm5",
+            "vmovaps [{buf} + 64], ymm6",
+            "vmovaps [{buf} + 96], ymm7",
 
-            "vbroadcastss ymm4,  dword ptr [{c} + 16]",
-            "vbroadcastss ymm12, dword ptr [{c} + 20]",
-            "vbroadcastss ymm8,  dword ptr [{c} + 40]",
-            "vbroadcastss ymm13, dword ptr [{c} + 44]",
-            "vmovaps ymm5, ymm4",
-            "vmovaps ymm6, ymm4",
-            "vmovaps ymm7, ymm4",
-            "vmovaps ymm9, ymm8",
-            "vmovaps ymm10, ymm8",
-            "vmovaps ymm11, ymm8",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 24]",
-            "vbroadcastss ymm13, dword ptr [{c} + 48]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 28]",
-            "vbroadcastss ymm13, dword ptr [{c} + 52]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 32]",
-            "vbroadcastss ymm13, dword ptr [{c} + 56]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 36]",
-            "vbroadcastss ymm13, dword ptr [{c} + 60]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 12]",
-            "vrcpps ymm0, ymm8",
-            "vrcpps ymm1, ymm9",
-            "vrcpps ymm2, ymm10",
-            "vrcpps ymm3, ymm11",
-            "vfnmadd213ps ymm8,  ymm0, ymm12",
-            "vfnmadd213ps ymm9,  ymm1, ymm12",
-            "vfnmadd213ps ymm10, ymm2, ymm12",
-            "vfnmadd213ps ymm11, ymm3, ymm12",
-            "vmulps ymm0, ymm0, ymm8",
-            "vmulps ymm1, ymm1, ymm9",
-            "vmulps ymm2, ymm2, ymm10",
-            "vmulps ymm3, ymm3, ymm11",
-
-            "vmulps ymm4, ymm4, ymm0",
-            "vmulps ymm5, ymm5, ymm1",
-            "vmulps ymm6, ymm6, ymm2",
-            "vmulps ymm7, ymm7, ymm3",
-            "vmulps ymm4, ymm4, ymmword ptr [{ax} + 0]",
-            "vmulps ymm5, ymm5, ymmword ptr [{ax} + 32]",
-            "vmulps ymm6, ymm6, ymmword ptr [{ax} + 64]",
-            "vmulps ymm7, ymm7, ymmword ptr [{ax} + 96]",
-            "vminps ymm4, ymm4, ymm13",
-            "vminps ymm5, ymm5, ymm13",
-            "vminps ymm6, ymm6, ymm13",
-            "vminps ymm7, ymm7, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 0]",
-            "vmulps ymm8,  ymm12, ymmword ptr [{x} + 0]",
-            "vmulps ymm9,  ymm12, ymmword ptr [{x} + 32]",
-            "vmulps ymm10, ymm12, ymmword ptr [{x} + 64]",
-            "vmulps ymm11, ymm12, ymmword ptr [{x} + 96]",
-            "vandps ymm0,  ymm8,  ymm15",
-            "vandps ymm1,  ymm9,  ymm15",
-            "vandps ymm2,  ymm10, ymm15",
-            "vandps ymm3,  ymm11, ymm15",
-            "vfmadd213ps ymm4, ymm0, ymm8",
-            "vfmadd213ps ymm5, ymm1, ymm9",
-            "vfmadd213ps ymm6, ymm2, ymm10",
-            "vfmadd213ps ymm7, ymm3, ymm11",
-            "vmovaps [{x} + 0],  ymm4",
-            "vmovaps [{x} + 32], ymm5",
-            "vmovaps [{x} + 64], ymm6",
-            "vmovaps [{x} + 96], ymm7",
-
-            x = in(reg) buf,
-            ax = in(reg) ax_ptr,
+            buf = in(reg) buf,
+            a3 = in(reg) ax_ptr,
             c = in(reg) c_ptr,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
             out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
@@ -343,14 +347,14 @@ pub(crate) unsafe fn avx2_bias_gelu_2x16_store_asm(
         core::arch::asm!(
             "vmovups ymm12, [{bias} + 0]",
             "vmovups ymm13, [{bias} + 32]",
-            "vaddps ymm0, ymm12, ymmword ptr [{x} + 0]",
-            "vaddps ymm1, ymm13, ymmword ptr [{x} + 32]",
-            "vaddps ymm2, ymm12, ymmword ptr [{x} + 64]",
-            "vaddps ymm3, ymm13, ymmword ptr [{x} + 96]",
-            "vmovaps [{x} + 0],  ymm0",
-            "vmovaps [{x} + 32], ymm1",
-            "vmovaps [{x} + 64], ymm2",
-            "vmovaps [{x} + 96], ymm3",
+            "vaddps ymm0, ymm12, ymmword ptr [{buf} + 0]",
+            "vaddps ymm1, ymm13, ymmword ptr [{buf} + 32]",
+            "vaddps ymm2, ymm12, ymmword ptr [{buf} + 64]",
+            "vaddps ymm3, ymm13, ymmword ptr [{buf} + 96]",
+            "vmovaps [{buf} + 0],  ymm0",
+            "vmovaps [{buf} + 32], ymm1",
+            "vmovaps [{buf} + 64], ymm2",
+            "vmovaps [{buf} + 96], ymm3",
 
             "vbroadcastss ymm15, dword ptr [{c} + 4]",
             "vbroadcastss ymm14, dword ptr [{c} + 8]",
@@ -358,132 +362,17 @@ pub(crate) unsafe fn avx2_bias_gelu_2x16_store_asm(
             "vandps ymm1, ymm1, ymm15",
             "vandps ymm2, ymm2, ymm15",
             "vandps ymm3, ymm3, ymm15",
-            "vminps ymm0, ymm0, ymm14",
-            "vminps ymm1, ymm1, ymm14",
-            "vminps ymm2, ymm2, ymm14",
-            "vminps ymm3, ymm3, ymm14",
-            "vmovaps [{ax} + 0],  ymm0",
-            "vmovaps [{ax} + 32], ymm1",
-            "vmovaps [{ax} + 64], ymm2",
-            "vmovaps [{ax} + 96], ymm3",
-            "vmulps ymm0, ymm0, ymm0",
-            "vmulps ymm1, ymm1, ymm1",
-            "vmulps ymm2, ymm2, ymm2",
-            "vmulps ymm3, ymm3, ymm3",
-
-            "vbroadcastss ymm4,  dword ptr [{c} + 16]",
-            "vbroadcastss ymm12, dword ptr [{c} + 20]",
-            "vbroadcastss ymm8,  dword ptr [{c} + 40]",
-            "vbroadcastss ymm13, dword ptr [{c} + 44]",
-            "vmovaps ymm5, ymm4",
-            "vmovaps ymm6, ymm4",
-            "vmovaps ymm7, ymm4",
-            "vmovaps ymm9, ymm8",
-            "vmovaps ymm10, ymm8",
-            "vmovaps ymm11, ymm8",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 24]",
-            "vbroadcastss ymm13, dword ptr [{c} + 48]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 28]",
-            "vbroadcastss ymm13, dword ptr [{c} + 52]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 32]",
-            "vbroadcastss ymm13, dword ptr [{c} + 56]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 36]",
-            "vbroadcastss ymm13, dword ptr [{c} + 60]",
-            "vfmadd213ps ymm4,  ymm0, ymm12",
-            "vfmadd213ps ymm5,  ymm1, ymm12",
-            "vfmadd213ps ymm6,  ymm2, ymm12",
-            "vfmadd213ps ymm7,  ymm3, ymm12",
-            "vfmadd213ps ymm8,  ymm0, ymm13",
-            "vfmadd213ps ymm9,  ymm1, ymm13",
-            "vfmadd213ps ymm10, ymm2, ymm13",
-            "vfmadd213ps ymm11, ymm3, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 12]",
-            "vrcpps ymm0, ymm8",
-            "vrcpps ymm1, ymm9",
-            "vrcpps ymm2, ymm10",
-            "vrcpps ymm3, ymm11",
-            "vfnmadd213ps ymm8,  ymm0, ymm12",
-            "vfnmadd213ps ymm9,  ymm1, ymm12",
-            "vfnmadd213ps ymm10, ymm2, ymm12",
-            "vfnmadd213ps ymm11, ymm3, ymm12",
-            "vmulps ymm0, ymm0, ymm8",
-            "vmulps ymm1, ymm1, ymm9",
-            "vmulps ymm2, ymm2, ymm10",
-            "vmulps ymm3, ymm3, ymm11",
-
-            "vmulps ymm4, ymm4, ymm0",
-            "vmulps ymm5, ymm5, ymm1",
-            "vmulps ymm6, ymm6, ymm2",
-            "vmulps ymm7, ymm7, ymm3",
-            "vmulps ymm4, ymm4, ymmword ptr [{ax} + 0]",
-            "vmulps ymm5, ymm5, ymmword ptr [{ax} + 32]",
-            "vmulps ymm6, ymm6, ymmword ptr [{ax} + 64]",
-            "vmulps ymm7, ymm7, ymmword ptr [{ax} + 96]",
-            "vminps ymm4, ymm4, ymm13",
-            "vminps ymm5, ymm5, ymm13",
-            "vminps ymm6, ymm6, ymm13",
-            "vminps ymm7, ymm7, ymm13",
-
-            "vbroadcastss ymm12, dword ptr [{c} + 0]",
-            "vmulps ymm8,  ymm12, ymmword ptr [{x} + 0]",
-            "vmulps ymm9,  ymm12, ymmword ptr [{x} + 32]",
-            "vmulps ymm10, ymm12, ymmword ptr [{x} + 64]",
-            "vmulps ymm11, ymm12, ymmword ptr [{x} + 96]",
-            "vandps ymm0,  ymm8,  ymm15",
-            "vandps ymm1,  ymm9,  ymm15",
-            "vandps ymm2,  ymm10, ymm15",
-            "vandps ymm3,  ymm11, ymm15",
-            "vfmadd213ps ymm4, ymm0, ymm8",
-            "vfmadd213ps ymm5, ymm1, ymm9",
-            "vfmadd213ps ymm6, ymm2, ymm10",
-            "vfmadd213ps ymm7, ymm3, ymm11",
+            asm_gelu_4x8!(),
             "vmovups [{d0} + 0],  ymm4",
             "vmovups [{d0} + 32], ymm5",
             "vmovups [{d1} + 0],  ymm6",
             "vmovups [{d1} + 32], ymm7",
 
-            x = in(reg) acc,
+            buf = in(reg) acc,
             bias = in(reg) bias,
             d0 = in(reg) dst0,
             d1 = in(reg) dst1,
-            ax = in(reg) ax_ptr,
+            a3 = in(reg) ax_ptr,
             c = in(reg) c_ptr,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
             out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
@@ -498,11 +387,21 @@ pub(crate) unsafe fn avx2_bias_gelu_2x16_store_asm(
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn avx2_exp_ps(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    unsafe { exp_avx2::<false>(x) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn exp_avx2<const NONPOSITIVE: bool>(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let lo = _mm256_set1_ps(-87.33654);
     let hi = _mm256_set1_ps(88.72284);
     let zero_mask = _mm256_cmp_ps(x, lo, _CMP_GE_OQ);
-    let xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    let mut xc = _mm256_max_ps(x, lo);
+    if !NONPOSITIVE {
+        xc = _mm256_min_ps(xc, hi);
+    }
 
     let kf = _mm256_round_ps(_mm256_mul_ps(xc, _mm256_set1_ps(LOG2E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     let r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(LN2_HI), xc);
@@ -515,7 +414,14 @@ pub(crate) unsafe fn avx2_exp_ps(x: std::arch::x86_64::__m256) -> std::arch::x86
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
 
-    let ki = _mm256_cvtps_epi32(kf);
+    // At k = 128, 2^k alone is infinite even when p < 1. Scale by
+    // 2^127 and double p exactly so the final multiply decides overflow.
+    let mut ki = _mm256_cvtps_epi32(kf);
+    if !NONPOSITIVE {
+        let top = _mm256_cmp_ps(kf, _mm256_set1_ps(128.0), _CMP_EQ_OQ);
+        ki = _mm256_add_epi32(ki, _mm256_castps_si256(top));
+        p = _mm256_add_ps(p, _mm256_and_ps(p, top));
+    }
     let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
     _mm256_and_ps(_mm256_mul_ps(p, pow2k), zero_mask)
 }
@@ -589,20 +495,19 @@ pub(crate) unsafe fn sum_exp_shifted_avx2(x: &[f32], max_val: f32) -> f32 {
     while i + 16 <= n {
         let v0 = _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(i)) }, vmax);
         let v1 = _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(i + 8)) }, vmax);
-        acc0 = _mm256_add_ps(acc0, unsafe { avx2_exp_ps(v0) });
-        acc1 = _mm256_add_ps(acc1, unsafe { avx2_exp_ps(v1) });
+        acc0 = _mm256_add_ps(acc0, unsafe { exp_avx2::<true>(v0) });
+        acc1 = _mm256_add_ps(acc1, unsafe { exp_avx2::<true>(v1) });
         i += 16;
     }
-    while i + 8 <= n {
+    if i + 8 <= n {
         let v0 = _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(i)) }, vmax);
-        acc0 = _mm256_add_ps(acc0, unsafe { avx2_exp_ps(v0) });
+        acc0 = _mm256_add_ps(acc0, unsafe { exp_avx2::<true>(v0) });
         i += 8;
     }
     let acc = _mm256_add_ps(acc0, acc1);
     let mut sum = unsafe { hsum256_ps(acc) };
-    while i < n {
-        sum += (*unsafe { &*ptr.add(i) } - max_val).exp();
-        i += 1;
+    for &v in &x[i..] {
+        sum += (v - max_val).exp();
     }
     sum
 }
@@ -666,7 +571,7 @@ unsafe fn softmax_inplace_avx2(x: &mut [f32]) {
     let mut vsum = _mm256_setzero_ps();
     i = 0;
     while i + 8 <= n {
-        let e = unsafe { avx2_exp_ps(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vm)) };
+        let e = unsafe { exp_avx2::<true>(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vm)) };
         unsafe { _mm256_storeu_ps(ptr.add(i), e) };
         vsum = _mm256_add_ps(vsum, e);
         i += 8;

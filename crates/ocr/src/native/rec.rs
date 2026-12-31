@@ -12,17 +12,17 @@ use crate::native::blocks::{
     match_stem_v6, pack_dense_conv, BackboneBlock, Cursor, DenseConv, StemV6,
 };
 use crate::native::conv::{
-    avgpool_3x2_nhwc, conv_dense_row, dw_conv_nhwc, dw_conv_nhwc_single, layernorm_rows,
+    avgpool_3x2_nhwc, conv_dense_row, dw_conv_nhwc_single, layernorm_rows,
     svtr_mha_head_from_qkv, DwWeights,
 };
 use crate::native::gemm::{
-    ctc_argmax_cond_softmax, gemm_packed_par, gemm_packed_tile, has_avx2_fma, Activation, Epilogue,
-    PackedB, PanelWidth,
+    ctc_argmax_cond_softmax, gemm_packed, has_avx2_fma, Activation, Epilogue,
+    Output, PackedB, PanelWidth,
 };
 use crate::native::onnx::parse_onnx;
 use crate::native::pool::{AlignedBuf, EnginePool, LineBufs, RecArena, ThreadScratch};
 use crate::paddle::Strip;
-use crate::ImageRef;
+use crate::{CancelToken, ImageRef, OcrError};
 
 struct LinearLayer {
     w: PackedB,
@@ -75,15 +75,18 @@ pub(crate) struct NativeRecModel {
     stem: RecStem,
     blocks: Vec<BackboneBlock>,
     neck: RecNeck,
-    ctc_w: PackedB, // [C_dict/16, K_ctc, 16]
-    ctc_b: AlignedBuf,
-    k_ctc: usize,
-    c_dict: usize,
+    ctc: LinearLayer,
+}
+
+pub(crate) struct RecognizedPage {
+    pub classes: Vec<u32>,
+    pub probs: Vec<f32>,
+    pub offsets: Vec<usize>,
 }
 
 impl NativeRecModel {
     pub fn num_classes(&self) -> usize {
-        self.c_dict
+        self.ctc.w.n
     }
 }
 
@@ -112,6 +115,9 @@ fn match_matmul_add(c: &mut Cursor<'_>, expected_in: &str, panel_override: Optio
         return None;
     }
     let (k, n) = (wd[0], wd[1]);
+    if k > 1024 || n > 65_536 {
+        return None;
+    }
     let add = c.next_op("Add")?;
     if add.inputs.len() != 2 || add.inputs[0] != mm.outputs[0] {
         return None;
@@ -178,6 +184,28 @@ fn match_layernorm(c: &mut Cursor<'_>, expected_in: &str, d: usize) -> Option<(L
     ))
 }
 
+fn match_slice(c: &mut Cursor<'_>, input: &str, start: i64, end: i64) -> Option<String> {
+    let slice = c.next_op("Slice")?;
+    if slice.inputs[0] != input
+        || c.init_i64(&slice.inputs[1])? != [start]
+        || c.init_i64(&slice.inputs[2])? != [end]
+        || c.init_i64(&slice.inputs[3])? != [0]
+        || (slice.inputs.len() == 5 && c.init_i64(&slice.inputs[4])? != [1])
+    {
+        return None;
+    }
+    Some(slice.outputs[0].clone())
+}
+
+fn match_squeezed_slice(c: &mut Cursor<'_>, input: &str, index: i64) -> Option<String> {
+    let slice = match_slice(c, input, index, index + 1)?;
+    let sq = c.next_op("Squeeze")?;
+    if sq.inputs[0] != slice || sq.attr_ints("axes")? != [0] {
+        return None;
+    }
+    Some(sq.outputs[0].clone())
+}
+
 fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(SvtrBlock, String)> {
     let (ln1, ln1_out) = match_layernorm(c, x_name, dim)?;
     let (qkv, qkv_out) = match_matmul_add(c, &ln1_out, None)?;
@@ -196,7 +224,7 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
     }
     let num_heads = usize::try_from(shape[3]).ok()?;
     let head_dim = usize::try_from(shape[4]).ok()?;
-    if num_heads * head_dim != dim {
+    if num_heads.checked_mul(head_dim)? != dim {
         return None;
     }
     let tr1 = c.next_op("Transpose")?;
@@ -206,21 +234,14 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
     let qkv_t = tr1.outputs[0].clone();
 
     // Q slice(0..1) -> Squeeze(0) -> Mul(scale) -> Shape -> Reshape
-    let sq0 = c.next_op("Slice")?;
-    if sq0.inputs[0] != qkv_t {
-        return None;
-    }
-    let q_sq = c.next_op("Squeeze")?;
-    if q_sq.inputs[0] != sq0.outputs[0] {
-        return None;
-    }
+    let q = match_squeezed_slice(c, &qkv_t, 0)?;
     let q_mul = c.next_op("Mul")?;
-    if q_mul.inputs[0] != q_sq.outputs[0] {
+    if q_mul.inputs[0] != q {
         return None;
     }
     let scale = c.init_scalar_f32(&q_mul.inputs[1])?;
     let q_sh = c.next_op("Shape")?;
-    if q_sh.inputs[0] != q_sq.outputs[0] {
+    if q_sh.inputs[0] != q {
         return None;
     }
     let q_rsh = c.next_op("Reshape")?;
@@ -229,26 +250,12 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
     }
 
     // K slice(1..2) -> Squeeze(0), V slice(2..3) -> Squeeze(0)
-    let sk = c.next_op("Slice")?;
-    if sk.inputs[0] != qkv_t {
-        return None;
-    }
-    let k_sq = c.next_op("Squeeze")?;
-    if k_sq.inputs[0] != sk.outputs[0] {
-        return None;
-    }
-    let sv = c.next_op("Slice")?;
-    if sv.inputs[0] != qkv_t {
-        return None;
-    }
-    let v_sq = c.next_op("Squeeze")?;
-    if v_sq.inputs[0] != sv.outputs[0] {
-        return None;
-    }
+    let k = match_squeezed_slice(c, &qkv_t, 1)?;
+    let v = match_squeezed_slice(c, &qkv_t, 2)?;
 
     // Transpose K([0, 1, 3, 2]) -> MatMul(Q, K^T) -> Softmax(axis=3) -> MatMul(attn, V)
     let kt = c.next_op("Transpose")?;
-    if kt.inputs[0] != k_sq.outputs[0] || kt.attr_ints("perm") != Some(&[0, 1, 3, 2]) {
+    if kt.inputs[0] != k || kt.attr_ints("perm") != Some(&[0, 1, 3, 2]) {
         return None;
     }
     let qk = c.next_op("MatMul")?;
@@ -260,7 +267,7 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
         return None;
     }
     let av = c.next_op("MatMul")?;
-    if av.inputs[0] != sm.outputs[0] || av.inputs[1] != v_sq.outputs[0] {
+    if av.inputs[0] != sm.outputs[0] || av.inputs[1] != v {
         return None;
     }
     let tr_out = c.next_op("Transpose")?;
@@ -268,7 +275,7 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
         return None;
     }
     let rsh_out = c.next_op("Reshape")?;
-    if rsh_out.inputs[0] != tr_out.outputs[0] {
+    if rsh_out.inputs[0] != tr_out.outputs[0] || c.init_i64(&rsh_out.inputs[1])? != [0, -1, dim as i64] {
         return None;
     }
 
@@ -283,7 +290,7 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
     let (ffn1, ffn1_out) = match_matmul_add(c, &ln2_out, None)?;
     let silu_out = match_silu(c, &ffn1_out)?;
     let (ffn2, ffn2_out) = match_matmul_add(c, &silu_out, None)?;
-    if ffn2.w.n != dim {
+    if ffn1.w.k != dim || ffn2.w.k != ffn1.w.n || ffn2.w.n != dim {
         return None;
     }
     let res2 = match_add_pair(c, &res1, &ffn2_out)?;
@@ -291,23 +298,19 @@ fn match_svtr_block(c: &mut Cursor<'_>, x_name: &str, dim: usize) -> Option<(Svt
     Some((SvtrBlock { ln1, qkv, num_heads, head_dim, scale, proj, ln2, ffn1, ffn2 }, res2))
 }
 
-fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecModel> {
-    let mut c = Cursor::new(graph);
-    let (stem, mut cur_name) = match_stem_v6(&mut c, &graph.inputs[0])?;
-    let mut cur_c = stem.conv4.oc;
-
-    // Backbone blocks until AveragePool
+fn match_backbone(c: &mut Cursor<'_>, mut cur_name: String, mut cur_c: usize) -> Option<(Vec<BackboneBlock>, String, usize)> {
     let mut blocks = Vec::new();
     while c.peek().is_some_and(|n| n.op_type == "Conv") {
-        let (blk, out_name, out_c) = match_backbone_block(&mut c, &cur_name, cur_c)?;
-        if !((blk.sh == 1 && blk.sw == 1) || (blk.sh == 2 && blk.sw == 1)) {
+        let (blk, out_name, out_c) = match_backbone_block(c, &cur_name, cur_c)?;
+        if blk.sw != 1 {
             return None;
         }
         blocks.push(blk);
         cur_name = out_name;
         cur_c = out_c;
     }
-    if blocks.is_empty() {
+    // Both recognizers feed exactly three rows into the final height reduction.
+    if blocks.iter().filter(|b| b.sh == 2).count() != 2 {
         return None;
     }
 
@@ -316,10 +319,26 @@ fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMo
     if ap.inputs[0] != cur_name
         || ap.attr_ints("kernel_shape") != Some(&[3, 2])
         || ap.attr_ints("strides") != Some(&[3, 2])
+        || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4]
     {
         return None;
     }
-    let pool_out = ap.outputs[0].clone();
+    Some((blocks, ap.outputs[0].clone(), cur_c))
+}
+
+fn match_ctc(c: &mut Cursor<'_>, input: &str, channels: usize, output: &str) -> Option<LinearLayer> {
+    let (ctc, logits) = match_matmul_add(c, input, Some(PanelWidth::N16))?;
+    let sm = c.next_op("Softmax")?;
+    if ctc.w.k != channels || sm.inputs[0] != logits || sm.attr_i("axis")? != 2 || sm.outputs[0] != output || !c.is_eof() {
+        return None;
+    }
+    Some(ctc)
+}
+
+fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecModel> {
+    let mut c = Cursor::new(graph);
+    let (stem, stem_out) = match_stem_v6(&mut c, &graph.inputs[0])?;
+    let (blocks, pool_out, cur_c) = match_backbone(&mut c, stem_out, stem.conv4.w.n)?;
 
     // Shortcut branch: Conv 1x1 + BN + SiLU
     let sc_raw = match_conv(&mut c, &pool_out, false)?;
@@ -339,7 +358,7 @@ fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMo
     let proj_in = pack_dense_conv(pin_raw)?;
 
     let dw_raw = match_conv(&mut c, &pin_silu, false)?;
-    if !dw_raw.is_dw || dw_raw.kh != 1 || dw_raw.kw != 7 || dw_raw.pad_top != 0 || dw_raw.pad_left != 3 || dw_raw.ic != svtr_dim {
+    if !dw_raw.is_dw || dw_raw.kh != 1 || dw_raw.kw != 7 || dw_raw.ic != svtr_dim {
         return None;
     }
     let dw_silu = match_silu(&mut c, &dw_raw.out_name)?;
@@ -349,16 +368,12 @@ fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMo
     // Shape/Slice/Squeeze/Shape/Slice/Concat/Reshape/Transpose([0,2,1]) -> [B, T, svtr_dim]
     let sh1 = c.next_op("Shape")?;
     if sh1.inputs[0] != local_add { return None; }
-    let sl1 = c.next_op("Slice")?;
-    if sl1.inputs[0] != sh1.outputs[0] { return None; }
-    let sq1 = c.next_op("Squeeze")?;
-    if sq1.inputs[0] != sl1.outputs[0] { return None; }
+    let seq_len = match_squeezed_slice(&mut c, &sh1.outputs[0], 3)?;
     let sh2 = c.next_op("Shape")?;
     if sh2.inputs[0] != local_add { return None; }
-    let sl2 = c.next_op("Slice")?;
-    if sl2.inputs[0] != sh2.outputs[0] { return None; }
+    let sl2 = match_slice(&mut c, &sh2.outputs[0], 0, 2)?;
     let cat_s = c.next_op("Concat")?;
-    if cat_s.inputs[0] != sl2.outputs[0] { return None; }
+    if cat_s.inputs.len() != 2 || cat_s.inputs[0] != sl2 || cat_s.attr_i("axis")? != 0 || c.init_i64(&cat_s.inputs[1])? != [-1] { return None; }
     let rsh = c.next_op("Reshape")?;
     if rsh.inputs[0] != local_add || rsh.inputs[1] != cat_s.outputs[0] { return None; }
     let tr = c.next_op("Transpose")?;
@@ -370,8 +385,14 @@ fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMo
 
     // Unsqueeze -> Concat -> Reshape -> Transpose([0,3,1,2]) -> Add(shortcut) -> Squeeze(2) -> Transpose([0,2,1])
     let usq = c.next_op("Unsqueeze")?;
-    if usq.inputs[0] != sq1.outputs[0] { return None; }
+    if usq.inputs[0] != seq_len || usq.attr_ints("axes")? != [0] { return None; }
     let cat_r = c.next_op("Concat")?;
+    if cat_r.inputs.len() != 4 || cat_r.attr_i("axis")? != 0
+        || c.init_i64(&cat_r.inputs[0])? != [0] || c.init_i64(&cat_r.inputs[1])? != [1]
+        || cat_r.inputs[2] != usq.outputs[0] || c.init_i64(&cat_r.inputs[3])? != [svtr_dim as i64]
+    {
+        return None;
+    }
     let rsh_b = c.next_op("Reshape")?;
     if rsh_b.inputs[0] != fln_out || rsh_b.inputs[1] != cat_r.outputs[0] { return None; }
     let tr_b = c.next_op("Transpose")?;
@@ -382,26 +403,12 @@ fn try_match_small_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMo
     let tr_ctc = c.next_op("Transpose")?;
     if tr_ctc.inputs[0] != sq_h.outputs[0] || tr_ctc.attr_ints("perm") != Some(&[0, 2, 1]) { return None; }
 
-    // Final CTC Linear + Softmax (always N16 panel for blocked CTC engine!)
-    let (ctc, ctc_out) = match_matmul_add(&mut c, &tr_ctc.outputs[0], Some(PanelWidth::N16))?;
-    let sm = c.next_op("Softmax")?;
-    if sm.inputs[0] != ctc_out || sm.attr_i("axis") != Some(2) || sm.outputs[0] != graph.outputs[0] {
-        return None;
-    }
-    if !c.is_eof() {
-        return None;
-    }
-
-    let k_ctc = ctc.w.k;
-    let c_dict = ctc.w.n;
+    let ctc = match_ctc(&mut c, &tr_ctc.outputs[0], svtr_dim, &graph.outputs[0])?;
     Some(NativeRecModel {
         stem: RecStem::V6(Box::new(stem)),
         blocks,
         neck: RecNeck::SmallSvtr { shortcut, proj_in, local_dw, svtr: Box::new([svtr0, svtr1]), final_ln },
-        ctc_w: ctc.w,
-        ctc_b: ctc.b,
-        k_ctc,
-        c_dict,
+        ctc,
     })
 }
 
@@ -418,32 +425,12 @@ fn try_match_tiny_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMod
     if rc1.is_dw || rc1.kh != 3 || rc1.kw != 3 || rc1.sh != 2 || rc1.sw != 2 || rc1.ic != rc0.oc {
         return None;
     }
-    let mut cur_name = rc1.out_name.clone();
-    let mut cur_c = rc1.oc;
+    let (blocks, pool_out, cur_c) = match_backbone(&mut c, rc1.out_name.clone(), rc1.oc)?;
     let conv0 = pack_dense_conv(rc0)?;
     let conv1 = pack_dense_conv(rc1)?;
 
-    let mut blocks = Vec::new();
-    while c.peek().is_some_and(|n| n.op_type == "Conv") {
-        let (blk, out_name, out_c) = match_backbone_block(&mut c, &cur_name, cur_c)?;
-        if !((blk.sh == 1 && blk.sw == 1) || (blk.sh == 2 && blk.sw == 1)) {
-            return None;
-        }
-        blocks.push(blk);
-        cur_name = out_name;
-        cur_c = out_c;
-    }
-    if blocks.is_empty() {
-        return None;
-    }
-
-    // AveragePool(3x2, s=(3,2)) -> Squeeze(2) -> Transpose([0,2,1]) -> Transpose([0,2,1]) -> Unsqueeze(2)
-    let ap = c.next_op("AveragePool")?;
-    if ap.inputs[0] != cur_name || ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2]) {
-        return None;
-    }
     let sq0 = c.next_op("Squeeze")?;
-    if sq0.inputs[0] != ap.outputs[0] || sq0.attr_ints("axes") != Some(&[2]) { return None; }
+    if sq0.inputs[0] != pool_out || sq0.attr_ints("axes") != Some(&[2]) { return None; }
     let tr0 = c.next_op("Transpose")?;
     if tr0.inputs[0] != sq0.outputs[0] || tr0.attr_ints("perm") != Some(&[0, 2, 1]) { return None; }
     let tr1 = c.next_op("Transpose")?;
@@ -453,7 +440,7 @@ fn try_match_tiny_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMod
 
     // DW 1x5 + Squeeze(2) + BN1d + HardSwish
     let dw_raw = match_conv(&mut c, &usq0.outputs[0], true)?;
-    if !dw_raw.is_dw || dw_raw.kh != 1 || dw_raw.kw != 5 || dw_raw.pad_top != 0 || dw_raw.pad_left != 2 || dw_raw.ic != cur_c {
+    if !dw_raw.is_dw || dw_raw.kh != 1 || dw_raw.kw != 5 || dw_raw.ic != cur_c {
         return None;
     }
     let (hs1_out, dw_hs_alpha, dw_hs_beta) = match_hardswish(&mut c, &dw_raw.out_name)?;
@@ -474,26 +461,12 @@ fn try_match_tiny_rec(graph: &crate::native::onnx::Graph) -> Option<NativeRecMod
     if tr2.inputs[0] != hs2_out || tr2.attr_ints("perm") != Some(&[0, 2, 1]) { return None; }
     let (lin0, l0_out) = match_matmul_add(&mut c, &tr2.outputs[0], None)?;
     if lin0.w.k != cur_c { return None; }
-    let (ctc, ctc_out) = match_matmul_add(&mut c, &l0_out, Some(PanelWidth::N16))?;
-    if ctc.w.k != lin0.w.n { return None; }
-    let sm = c.next_op("Softmax")?;
-    if sm.inputs[0] != ctc_out || sm.attr_i("axis") != Some(2) || sm.outputs[0] != graph.outputs[0] {
-        return None;
-    }
-    if !c.is_eof() {
-        return None;
-    }
-
-    let k_ctc = ctc.w.k;
-    let c_dict = ctc.w.n;
+    let ctc = match_ctc(&mut c, &l0_out, lin0.w.n, &graph.outputs[0])?;
     Some(NativeRecModel {
         stem: RecStem::Tiny { conv0, conv1 },
         blocks,
         neck: RecNeck::TinyNeck { dw, dw_hs_alpha, dw_hs_beta, pw, pw_hs_alpha, pw_hs_beta, lin0 },
-        ctc_w: ctc.w,
-        ctc_b: ctc.b,
-        k_ctc,
-        c_dict,
+        ctc,
     })
 }
 
@@ -504,14 +477,12 @@ const REC_H: usize = 48;
 /// Crop one line strip directly into NHWC `[48, bw, 3]` normalized to `[-1, 1]` BGR,
 /// preserving exact sampling coordinates (`p0 + t*(p1 - p0)`, zero float drift!).
 pub(crate) fn crop_line_nhwc(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, dst: &mut [f32]) {
-    let total = REC_H * bw * 3;
-    dst[..total].fill(0.0);
-
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2")
         && let Some((tl, bl, tr, br)) = strip.two_ribs()
         && img.width() >= 2
         && img.height() >= 2
+        && img.width().max(img.height()) <= 1 << 20
     {
         let max_x = img.width() as f32 - 1.51;
         let max_y = img.height() as f32 - 1.51;
@@ -520,6 +491,7 @@ pub(crate) fn crop_line_nhwc(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: us
             .all(|p| p.x >= 0.51 && p.x <= max_x && p.y >= 0.51 && p.y <= max_y);
         if interior {
             let k = ((strip.thickness() / REC_H as f32).ceil() as usize).clamp(1, 4);
+            dst[..REC_H * bw * 3].fill(0.0);
             unsafe {
                 crop_line_2rib_interior_avx2(img, tl, bl, tr, br, wi, bw, k, dst);
             }
@@ -893,15 +865,13 @@ unsafe fn crop_line_2rib_interior_avx2(
     }
 }
 
-// ---------- Per-Line Single-Thread Backbone + Neck Execution ----------
-
 impl NativeRecModel {
     /// Run recognition for ALL lines on a page:
     /// 1. Each line `i` is assigned its exact baseline `line_bw[i]` (from `batch_by_width`)
     /// 2. Lines run in parallel across `EnginePool` (longest-first LPT scheduling) into `hidden_page[Total_T, K_ctc]`
     /// 3. ONE page-wide blocked CTC GEMM + conditional AVX2 softmax computes `(classes, probs)` for every timestep!
     ///
-    /// Returns `(classes, probs, line_offsets, line_tlens)` indexed by original line index `0..boxes.len()`.
+    /// The last offset is the end of the last line, so each adjacent pair bounds one line.
     #[allow(clippy::too_many_arguments)]
     pub fn recognize_page(
         &self,
@@ -911,48 +881,44 @@ impl NativeRecModel {
         widths: &[usize],
         line_bws: &[usize],
         arena: &mut RecArena,
-    ) -> (Vec<u32>, Vec<f32>, Vec<usize>, Vec<usize>) {
+        cancel: &CancelToken,
+    ) -> Result<RecognizedPage, OcrError> {
         let n_lines = boxes.len();
-        if n_lines == 0 {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        }
         let nt = pool.num_threads();
         arena.ensure_scratch(nt);
 
         // Compute per-line output timestep count `T_i = bw_i / 8` and page-wide offsets.
-        let mut line_offsets = vec![0usize; n_lines];
-        let mut line_tlens = vec![0usize; n_lines];
+        let mut offsets = Vec::with_capacity(n_lines + 1);
         let mut total_t = 0usize;
-        for i in 0..n_lines {
-            let tlen = line_bws[i] / 8;
-            line_offsets[i] = total_t;
-            line_tlens[i] = tlen;
-            total_t += tlen;
+        let too_large = || OcrError::InvalidImage("recognition page too large".into());
+        for &bw in line_bws {
+            offsets.push(total_t);
+            total_t = total_t.checked_add(bw / 8).ok_or_else(too_large)?;
         }
+        offsets.push(total_t);
+        let k = self.ctc.w.k;
+        let hidden_len = total_t.checked_mul(k)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>()).ok_or_else(too_large)?;
         let mut is_line_start = vec![false; total_t];
-        for &off in &line_offsets {
-            if off < total_t {
-                is_line_start[off] = true;
-            }
+        for &off in &offsets[..n_lines] {
+            is_line_start[off] = true;
         }
 
-        arena.hidden_page.ensure_len(total_t * self.k_ctc);
+        arena.hidden_page.ensure_len(hidden_len);
 
         // LPT order: longest lines first so tail latency across 8 cores is minimized!
         let mut lpt: Vec<usize> = (0..n_lines).collect();
         lpt.sort_by(|&a, &b| line_bws[b].cmp(&line_bws[a]));
 
-        if n_lines < nt && nt > 1 {
-            // Sparse-page parallelism: keep all cores busy inside each line (`run_par_inplace`,
-            // parallel stem tiles, parallel neck GEMMs & MHA) instead of leaving cores idle!
+        if n_lines < nt {
+            // With too few lines to occupy the pool, split the work within each line.
             for &li in &lpt {
+                cancel.check()?;
                 let wi = widths[li];
                 let bw = line_bws[li];
-                let tlen = line_tlens[li];
-                let out_slice = &mut arena.hidden_page.as_mut_slice()
-                    [line_offsets[li] * self.k_ctc..(line_offsets[li] + tlen) * self.k_ctc];
-                self.run_one_line_backbone_neck_par(
-                    pool,
+                let out_slice = &mut arena.hidden_page.as_mut_slice()[offsets[li] * k..offsets[li + 1] * k];
+                self.run_line(
+                    Some(pool),
                     img,
                     &boxes[li].0,
                     wi,
@@ -964,157 +930,48 @@ impl NativeRecModel {
             }
         } else {
             let hidden_addr = arena.hidden_page.as_mut_ptr() as usize;
-            let lb_ptrs: Vec<usize> = arena.line_bufs.iter_mut().take(nt).map(|b| b as *mut LineBufs as usize).collect();
-            let sc_ptrs: Vec<usize> = arena.scratch.iter_mut().take(nt).map(|s| s as *mut ThreadScratch as usize).collect();
+            let lines = arena.line_bufs.as_mut_ptr() as usize;
+            let scratch = arena.scratch.as_mut_ptr() as usize;
 
             pool.par_for(n_lines, |tid, task_idx| {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let li = lpt[task_idx];
                 let wi = widths[li];
                 let bw = line_bws[li];
-                let tlen = line_tlens[li];
-                let out_slice = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (hidden_addr as *mut f32).add(line_offsets[li] * self.k_ctc),
-                        tlen * self.k_ctc,
-                    )
-                };
-                let lb = unsafe { &mut *(lb_ptrs[tid] as *mut LineBufs) };
-                let sc = unsafe { &mut *(sc_ptrs[tid] as *mut ThreadScratch) };
-                self.run_one_line_backbone_neck(img, &boxes[li].0, wi, bw, out_slice, lb, sc);
+                let tlen = offsets[li + 1] - offsets[li];
+                // Each line owns its hidden rows, and each worker has exclusive scratch until the join.
+                let out_slice = unsafe { std::slice::from_raw_parts_mut((hidden_addr as *mut f32).add(offsets[li] * k), tlen * k) };
+                let lb = unsafe { &mut *(lines as *mut LineBufs).add(tid) };
+                let sc = unsafe { &mut *(scratch as *mut ThreadScratch).add(tid) };
+                self.run_line(None, img, &boxes[li].0, wi, bw, out_slice, lb, std::slice::from_mut(sc));
             });
         }
 
-        // Page-wide blocked CTC GEMM + conditional AVX2 softmax!
+        cancel.check()?;
         let mut out_classes = vec![0u32; total_t];
         let mut out_probs = vec![0.0f32; total_t];
         ctc_argmax_cond_softmax(
             pool,
-            &arena.hidden_page.as_slice()[..total_t * self.k_ctc],
-            &self.ctc_w,
-            self.ctc_b.as_slice(),
+            arena.hidden_page.as_slice(),
+            &self.ctc.w,
+            self.ctc.b.as_slice(),
             total_t,
             &is_line_start,
             &mut out_classes,
             &mut out_probs,
             &mut arena.scratch,
+            cancel,
         );
-
-        (out_classes, out_probs, line_offsets, line_tlens)
+        cancel.check()?;
+        Ok(RecognizedPage { classes: out_classes, probs: out_probs, offsets })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_one_line_backbone_neck(
+    fn run_line(
         &self,
-        img: ImageRef<'_>,
-        strip: &Strip,
-        wi: usize,
-        bw: usize,
-        out_hidden: &mut [f32],
-        lb: &mut LineBufs,
-        sc: &mut ThreadScratch,
-    ) {
-        // 1+2. Crop line directly into NHWC `[48, bw, 3]` and run Stem -> `[12, bw/4, c_stem]` in `lb.a`
-        let h4 = REC_H / 4; // 12
-        let w4 = bw / 4;
-        match &self.stem {
-            RecStem::V6(stem) => {
-                lb.b.ensure_len(REC_H * bw * 3);
-                crop_line_nhwc(img, strip, wi, bw, lb.b.as_mut_slice());
-                let c1 = stem.conv4.oc;
-                lb.a.ensure_len(h4 * w4 * c1);
-                // Zero Y-halo: run full `h4 = 12` height in X-tiles of `w4_tile = 64` (L2-resident!).
-                const W4_TILE: usize = 64;
-                let mut x4 = 0usize;
-                while x4 < w4 {
-                    let x4_end = (x4 + W4_TILE).min(w4);
-                    unsafe {
-                        stem.run_xtile_from_f32(lb.b.as_ptr(), REC_H, bw, x4, x4_end, lb.a.as_mut_ptr(), sc);
-                    }
-                    x4 = x4_end;
-                }
-            }
-            RecStem::Tiny { conv0, conv1 } => {
-                lb.c.ensure_len(REC_H * bw * 3);
-                crop_line_nhwc(img, strip, wi, bw, lb.c.as_mut_slice());
-                let h2 = REC_H / 2;
-                let w2 = bw / 2;
-                let c0 = conv0.oc;
-                let c1 = conv1.oc;
-                lb.b.ensure_len(h2 * w2 * c0);
-                lb.a.ensure_len(h4 * w4 * c1);
-                let epi0 = Epilogue::bias_act(conv0.bias.as_ref().map(|b| b.as_slice()), Activation::Gelu);
-                for oy in 0..h2 {
-                    unsafe {
-                        conv_dense_row(
-                            lb.c.as_ptr(),
-                            REC_H,
-                            0,
-                            bw,
-                            3,
-                            &conv0.w,
-                            3,
-                            3,
-                            2,
-                            2,
-                            1,
-                            1,
-                            oy,
-                            w2,
-                            lb.b.as_mut_ptr().add(oy * w2 * c0),
-                            c0,
-                            epi0,
-                        );
-                    }
-                }
-                let epi1 = Epilogue::bias_act(conv1.bias.as_ref().map(|b| b.as_slice()), Activation::None);
-                for oy in 0..h4 {
-                    unsafe {
-                        conv_dense_row(
-                            lb.b.as_ptr(),
-                            h2,
-                            0,
-                            w2,
-                            c0,
-                            &conv1.w,
-                            3,
-                            3,
-                            2,
-                            2,
-                            1,
-                            1,
-                            oy,
-                            w4,
-                            lb.a.as_mut_ptr().add(oy * w4 * c1),
-                            c1,
-                            epi1,
-                        );
-                    }
-                }
-            }
-        }
-
-        // 3. Backbone blocks ping-ponging `lb.a <-> lb.b` (fusing DW 3x3 -> FFN on non-SE blocks!)
-        let mut cur_h = h4;
-        let mut cur_w = w4;
-        for blk in &self.blocks {
-            (cur_h, cur_w) = blk.run_single_pingpong(&mut lb.a, &mut lb.b, cur_h, cur_w, sc);
-        }
-        let bb_c = self.blocks.last().unwrap().pw2_w.n;
-        debug_assert_eq!(cur_h, 3);
-
-        // 4. AveragePool(3x2, s=(3,2)) -> `[tlen, bb_c]` in `lb.b`
-        let tlen = cur_w / 2;
-        lb.b.ensure_len(tlen * bb_c);
-        avgpool_3x2_nhwc(lb.a.as_slice(), cur_w, bb_c, lb.b.as_mut_slice());
-
-        // 5. Neck -> writes `[tlen, k_ctc]` into `out_hidden` (3-buffer `lb.{a,b,c}` + `sc.buf_d`!)
-        self.run_neck_single(tlen, bb_c, out_hidden, lb, sc);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_one_line_backbone_neck_par(
-        &self,
-        pool: &EnginePool,
+        pool: Option<&EnginePool>,
         img: ImageRef<'_>,
         strip: &Strip,
         wi: usize,
@@ -1123,156 +980,76 @@ impl NativeRecModel {
         lb: &mut LineBufs,
         scratch: &mut [ThreadScratch],
     ) {
-        let nt = pool.num_threads();
-        let h4 = REC_H / 4; // 12
-        let w4 = bw / 4;
+        let (mut h, mut w) = (REC_H / 4, bw / 4);
         match &self.stem {
             RecStem::V6(stem) => {
                 lb.b.ensure_len(REC_H * bw * 3);
                 crop_line_nhwc(img, strip, wi, bw, lb.b.as_mut_slice());
-                let c1 = stem.conv4.oc;
-                lb.a.ensure_len(h4 * w4 * c1);
-                const W4_TILE: usize = 64;
-                let n_tiles = w4.div_ceil(W4_TILE);
-                if n_tiles > 1 {
-                    let inp_addr = lb.b.as_ptr() as usize;
-                    let out_addr = lb.a.as_mut_ptr() as usize;
-                    let sc_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s as *mut ThreadScratch as usize).collect();
-                    pool.par_for(n_tiles, |tid, ti| {
-                        let x0 = ti * W4_TILE;
-                        let x1 = (x0 + W4_TILE).min(w4);
-                        let sc = unsafe { &mut *(sc_ptrs[tid] as *mut ThreadScratch) };
-                        unsafe {
-                            stem.run_xtile_from_f32(inp_addr as *const f32, REC_H, bw, x0, x1, out_addr as *mut f32, sc);
-                        }
-                    });
-                } else {
+                lb.a.ensure_len(h * w * stem.conv4.w.n);
+                let dst = lb.a.as_mut_ptr() as usize;
+                let slots = scratch.as_mut_ptr() as usize;
+                const TILE: usize = 64;
+                for_each(pool, w.div_ceil(TILE), |tid, tile| {
+                    let x = tile * TILE;
+                    // The tiles own disjoint columns and tid selects a private scratch buffer.
                     unsafe {
-                        stem.run_xtile_from_f32(lb.b.as_ptr(), REC_H, bw, 0, w4, lb.a.as_mut_ptr(), &mut scratch[0]);
+                        let sc = &mut *(slots as *mut ThreadScratch).add(tid);
+                        stem.run_xtile_from_f32(lb.b.as_ptr(), REC_H, bw, x, (x + TILE).min(w), dst as *mut f32, sc);
                     }
-                }
+                });
             }
             RecStem::Tiny { conv0, conv1 } => {
                 lb.c.ensure_len(REC_H * bw * 3);
                 crop_line_nhwc(img, strip, wi, bw, lb.c.as_mut_slice());
-                let h2 = REC_H / 2;
-                let w2 = bw / 2;
-                let c0 = conv0.oc;
-                let c1 = conv1.oc;
-                lb.b.ensure_len(h2 * w2 * c0);
-                lb.a.ensure_len(h4 * w4 * c1);
-                let inp_addr = lb.c.as_ptr() as usize;
-                let b_addr = lb.b.as_mut_ptr() as usize;
-                let a_addr = lb.a.as_mut_ptr() as usize;
-                let epi0 = Epilogue::bias_act(conv0.bias.as_ref().map(|b| b.as_slice()), Activation::Gelu);
-                pool.par_for(h2, |_tid, oy| {
-                    unsafe {
-                        conv_dense_row(
-                            inp_addr as *const f32,
-                            REC_H,
-                            0,
-                            bw,
-                            3,
-                            &conv0.w,
-                            3,
-                            3,
-                            2,
-                            2,
-                            1,
-                            1,
-                            oy,
-                            w2,
-                            (b_addr as *mut f32).add(oy * w2 * c0),
-                            c0,
-                            epi0,
-                        );
-                    }
-                });
-                let epi1 = Epilogue::bias_act(conv1.bias.as_ref().map(|b| b.as_slice()), Activation::None);
-                pool.par_for(h4, |_tid, oy| {
-                    unsafe {
-                        conv_dense_row(
-                            b_addr as *const f32,
-                            h2,
-                            0,
-                            w2,
-                            c0,
-                            &conv1.w,
-                            3,
-                            3,
-                            2,
-                            2,
-                            1,
-                            1,
-                            oy,
-                            w4,
-                            (a_addr as *mut f32).add(oy * w4 * c1),
-                            c1,
-                            epi1,
-                        );
-                    }
-                });
+                tiny_conv(pool, &lb.c, &mut lb.b, REC_H, bw, conv0, Activation::Gelu);
+                tiny_conv(pool, &lb.b, &mut lb.a, REC_H / 2, bw / 2, conv1, Activation::None);
             }
         }
-
-        // Backbone blocks ping-ponging across all cores!
-        let mut cur_h = h4;
-        let mut cur_w = w4;
         for blk in &self.blocks {
-            (cur_h, cur_w) = blk.run_par_pingpong(pool, &mut lb.a, &mut lb.b, cur_h, cur_w, None, scratch);
+            (h, w) = match pool {
+                Some(p) => blk.run_par_pingpong(p, &mut lb.a, &mut lb.b, h, w, scratch),
+                None => blk.run_single_pingpong(&mut lb.a, &mut lb.b, h, w, &mut scratch[0]),
+            };
         }
-        let bb_c = self.blocks.last().unwrap().pw2_w.n;
-        debug_assert_eq!(cur_h, 3);
+        debug_assert_eq!(h, 3);
+        let channels = self.blocks.last().unwrap().pw2_w.n;
+        let tlen = w / 2;
+        lb.b.ensure_len(tlen * channels);
+        avgpool_3x2_nhwc(lb.a.as_slice(), w, channels, lb.b.as_mut_slice());
 
-        let tlen = cur_w / 2;
-        lb.b.ensure_len(tlen * bb_c);
-        avgpool_3x2_nhwc(lb.a.as_slice(), cur_w, bb_c, lb.b.as_mut_slice());
-
-        // Parallelize neck GEMMs/MHA on wide lines (tlen >= 64), else single-thread avoids barrier overhead.
-        if tlen >= 64 {
-            self.run_neck_par(pool, tlen, bb_c, out_hidden, lb, scratch);
-        } else {
-            self.run_neck_single(tlen, bb_c, out_hidden, lb, &mut scratch[0]);
-        }
+        // Below 64 steps the barriers cost more than parallelizing attention saves.
+        self.run_neck(pool.filter(|_| tlen >= 64), tlen, out_hidden, lb, scratch);
     }
 
-    fn run_neck_single(
+    fn run_neck(
         &self,
+        pool: Option<&EnginePool>,
         tlen: usize,
-        bb_c: usize,
         out_hidden: &mut [f32],
         lb: &mut LineBufs,
-        sc: &mut ThreadScratch,
+        scratch: &mut [ThreadScratch],
     ) {
         match &self.neck {
             RecNeck::SmallSvtr { shortcut, proj_in, local_dw, svtr, final_ln } => {
-                let dim = shortcut.oc; // 120
-                lb.a.ensure_len(tlen * dim); // shortcut
-                lb.c.ensure_len(tlen * dim); // h0 / tmp1
-
-                // shortcut = SiLU(conv_sc(pool=lb.b)) -> lb.a
-                // h0       = SiLU(proj_in(pool=lb.b)) -> lb.c (lb.b `pool` is now dead!)
-                unsafe {
-                    gemm_packed_tile(
-                        lb.b.as_ptr(),
-                        bb_c,
-                        &shortcut.w,
-                        lb.a.as_mut_ptr(),
-                        dim,
-                        tlen,
-                        Epilogue::bias_act(shortcut.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
-                    );
-                    gemm_packed_tile(
-                        lb.b.as_ptr(),
-                        bb_c,
-                        &proj_in.w,
-                        lb.c.as_mut_ptr(),
-                        dim,
-                        tlen,
-                        Epilogue::bias_act(proj_in.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
-                    );
-                }
-                // local_dw(h0=lb.c) + SiLU -> lb.b, then x = h0 + local_dw_out in lb.b
+                let dim = shortcut.w.n;
+                lb.a.ensure_len(tlen * dim);
+                lb.c.ensure_len(tlen * dim);
+                gemm_packed(
+                    pool,
+                    lb.b.as_slice(),
+                    &shortcut.w,
+                    lb.a.as_mut_slice(),
+                    tlen,
+                    Output::Write(shortcut.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
+                );
+                gemm_packed(
+                    pool,
+                    lb.b.as_slice(),
+                    &proj_in.w,
+                    lb.c.as_mut_slice(),
+                    tlen,
+                    Output::Write(proj_in.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
+                );
                 lb.b.ensure_len(tlen * dim);
                 dw_conv_nhwc_single(
                     lb.c.as_slice(),
@@ -1291,70 +1068,34 @@ impl NativeRecModel {
                 );
                 add_inplace(lb.b.as_mut_slice(), lb.c.as_slice(), tlen * dim);
 
-                // Two SVTR Transformer blocks in-place on `lb.b` (`x`),
-                // reusing `lb.c` as `tmp1` and `sc.buf_d` as `qkv` / `ffn_mid` (disjoint from `sc.buf_c` MHA scratch)!
+                let mut qkv_buf = std::mem::take(&mut scratch[0].buf_d);
                 for blk in svtr.iter() {
                     layernorm_rows(lb.b.as_slice(), tlen, dim, blk.ln1.gamma.as_slice(), blk.ln1.beta.as_slice(), blk.ln1.eps, lb.c.as_mut_slice());
-                    sc.buf_d.ensure_len(tlen * 3 * dim);
-                    unsafe {
-                        gemm_packed_tile(
-                            lb.c.as_ptr(),
-                            dim,
-                            &blk.qkv.w,
-                            sc.buf_d.as_mut_ptr(),
-                            3 * dim,
-                            tlen,
-                            Epilogue::bias_act(Some(blk.qkv.b.as_slice()), Activation::None),
-                        );
-                    }
-                    run_mha_single(sc.buf_d.as_slice(), tlen, blk.num_heads, blk.head_dim, blk.scale, lb.c.as_mut_slice(), &mut sc.buf_c);
-                    unsafe {
-                        gemm_packed_tile(
-                            lb.c.as_ptr(),
-                            dim,
-                            &blk.proj.w,
-                            lb.b.as_mut_ptr(),
-                            dim,
-                            tlen,
-                            Epilogue {
-                                bias: Some(blk.proj.b.as_slice()),
-                                se_scale: None,
-                                residual: Some((lb.b.as_ptr(), dim)),
-                                act: Activation::None,
-                                gap_acc: None,
-                            },
-                        );
-                    }
+                    qkv_buf.ensure_len(tlen * 3 * dim);
+                    gemm_packed(
+                        pool,
+                        lb.c.as_slice(),
+                        &blk.qkv.w,
+                        qkv_buf.as_mut_slice(),
+                        tlen,
+                        Output::Write(Some(blk.qkv.b.as_slice()), Activation::None),
+                    );
+                    blk.attention(pool, qkv_buf.as_slice(), tlen, lb.c.as_mut_slice(), scratch);
+                    gemm_packed(pool, lb.c.as_slice(), &blk.proj.w, lb.b.as_mut_slice(), tlen, Output::Add(blk.proj.b.as_slice()));
                     layernorm_rows(lb.b.as_slice(), tlen, dim, blk.ln2.gamma.as_slice(), blk.ln2.beta.as_slice(), blk.ln2.eps, lb.c.as_mut_slice());
                     let ffn_dim = blk.ffn1.w.n;
-                    sc.buf_d.ensure_len(tlen * ffn_dim);
-                    unsafe {
-                        gemm_packed_tile(
-                            lb.c.as_ptr(),
-                            dim,
-                            &blk.ffn1.w,
-                            sc.buf_d.as_mut_ptr(),
-                            ffn_dim,
-                            tlen,
-                            Epilogue::bias_act(Some(blk.ffn1.b.as_slice()), Activation::Silu),
-                        );
-                        gemm_packed_tile(
-                            sc.buf_d.as_ptr(),
-                            ffn_dim,
-                            &blk.ffn2.w,
-                            lb.b.as_mut_ptr(),
-                            dim,
-                            tlen,
-                            Epilogue {
-                                bias: Some(blk.ffn2.b.as_slice()),
-                                se_scale: None,
-                                residual: Some((lb.b.as_ptr(), dim)),
-                                act: Activation::None,
-                                gap_acc: None,
-                            },
-                        );
-                    }
+                    qkv_buf.ensure_len(tlen * ffn_dim);
+                    gemm_packed(
+                        pool,
+                        lb.c.as_slice(),
+                        &blk.ffn1.w,
+                        qkv_buf.as_mut_slice(),
+                        tlen,
+                        Output::Write(Some(blk.ffn1.b.as_slice()), Activation::Silu),
+                    );
+                    gemm_packed(pool, qkv_buf.as_slice(), &blk.ffn2.w, lb.b.as_mut_slice(), tlen, Output::Add(blk.ffn2.b.as_slice()));
                 }
+                scratch[0].buf_d = qkv_buf;
 
                 layernorm_rows(lb.b.as_slice(), tlen, dim, final_ln.gamma.as_slice(), final_ln.beta.as_slice(), final_ln.eps, out_hidden);
                 add_inplace(out_hidden, lb.a.as_slice(), tlen * dim);
@@ -1378,160 +1119,36 @@ impl NativeRecModel {
                     Activation::HardSwish { alpha: *dw_hs_alpha, beta: *dw_hs_beta },
                     None,
                 );
-                unsafe {
-                    gemm_packed_tile(
-                        lb.a.as_ptr(),
-                        c_n,
-                        &pw.w,
-                        lb.c.as_mut_ptr(),
-                        c_n,
-                        tlen,
-                        Epilogue::bias_act(
-                            pw.bias.as_ref().map(|b| b.as_slice()),
-                            Activation::HardSwish { alpha: *pw_hs_alpha, beta: *pw_hs_beta },
-                        ),
-                    );
-                    gemm_packed_tile(
-                        lb.c.as_ptr(),
-                        c_n,
-                        &lin0.w,
-                        out_hidden.as_mut_ptr(),
-                        lin0.w.n,
-                        tlen,
-                        Epilogue::bias_act(Some(lin0.b.as_slice()), Activation::None),
-                    );
-                }
+                gemm_packed(
+                    None, lb.a.as_slice(), &pw.w, lb.c.as_mut_slice(), tlen,
+                    Output::Write(pw.bias.as_ref().map(|b| b.as_slice()), Activation::HardSwish { alpha: *pw_hs_alpha, beta: *pw_hs_beta }),
+                );
+                gemm_packed(None, lb.c.as_slice(), &lin0.w, out_hidden, tlen, Output::Write(Some(lin0.b.as_slice()), Activation::None));
             }
         }
     }
+}
 
-    fn run_neck_par(
-        &self,
-        pool: &EnginePool,
-        tlen: usize,
-        bb_c: usize,
-        out_hidden: &mut [f32],
-        lb: &mut LineBufs,
-        scratch: &mut [ThreadScratch],
-    ) {
-        match &self.neck {
-            RecNeck::SmallSvtr { shortcut, proj_in, local_dw, svtr, final_ln } => {
-                let dim = shortcut.oc;
-                lb.a.ensure_len(tlen * dim);
-                lb.c.ensure_len(tlen * dim);
-                gemm_packed_par(
-                    pool,
-                    lb.b.as_slice(),
-                    bb_c,
-                    &shortcut.w,
-                    lb.a.as_mut_slice(),
-                    dim,
-                    tlen,
-                    Epilogue::bias_act(shortcut.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
-                );
-                gemm_packed_par(
-                    pool,
-                    lb.b.as_slice(),
-                    bb_c,
-                    &proj_in.w,
-                    lb.c.as_mut_slice(),
-                    dim,
-                    tlen,
-                    Epilogue::bias_act(proj_in.bias.as_ref().map(|b| b.as_slice()), Activation::Silu),
-                );
-                lb.b.ensure_len(tlen * dim);
-                dw_conv_nhwc(
-                    pool,
-                    lb.c.as_slice(),
-                    1,
-                    tlen,
-                    local_dw,
-                    1,
-                    1,
-                    0,
-                    3,
-                    1,
-                    tlen,
-                    lb.b.as_mut_slice(),
-                    Activation::Silu,
-                    None,
-                    scratch,
-                );
-                add_inplace(lb.b.as_mut_slice(), lb.c.as_slice(), tlen * dim);
-
-                let mut qkv_buf = std::mem::take(&mut scratch[0].buf_d);
-                for blk in svtr.iter() {
-                    layernorm_rows(lb.b.as_slice(), tlen, dim, blk.ln1.gamma.as_slice(), blk.ln1.beta.as_slice(), blk.ln1.eps, lb.c.as_mut_slice());
-                    qkv_buf.ensure_len(tlen * 3 * dim);
-                    gemm_packed_par(
-                        pool,
-                        lb.c.as_slice(),
-                        dim,
-                        &blk.qkv.w,
-                        qkv_buf.as_mut_slice(),
-                        3 * dim,
-                        tlen,
-                        Epilogue::bias_act(Some(blk.qkv.b.as_slice()), Activation::None),
-                    );
-                    run_mha_par(pool, qkv_buf.as_slice(), tlen, blk.num_heads, blk.head_dim, blk.scale, lb.c.as_mut_slice(), scratch);
-                    let res_ptr = lb.b.as_ptr();
-                    gemm_packed_par(
-                        pool,
-                        lb.c.as_slice(),
-                        dim,
-                        &blk.proj.w,
-                        lb.b.as_mut_slice(),
-                        dim,
-                        tlen,
-                        Epilogue {
-                            bias: Some(blk.proj.b.as_slice()),
-                            se_scale: None,
-                            residual: Some((res_ptr, dim)),
-                            act: Activation::None,
-                            gap_acc: None,
-                        },
-                    );
-                    layernorm_rows(lb.b.as_slice(), tlen, dim, blk.ln2.gamma.as_slice(), blk.ln2.beta.as_slice(), blk.ln2.eps, lb.c.as_mut_slice());
-                    let ffn_dim = blk.ffn1.w.n;
-                    qkv_buf.ensure_len(tlen * ffn_dim);
-                    gemm_packed_par(
-                        pool,
-                        lb.c.as_slice(),
-                        dim,
-                        &blk.ffn1.w,
-                        qkv_buf.as_mut_slice(),
-                        ffn_dim,
-                        tlen,
-                        Epilogue::bias_act(Some(blk.ffn1.b.as_slice()), Activation::Silu),
-                    );
-                    let res_ptr = lb.b.as_ptr();
-                    gemm_packed_par(
-                        pool,
-                        qkv_buf.as_slice(),
-                        ffn_dim,
-                        &blk.ffn2.w,
-                        lb.b.as_mut_slice(),
-                        dim,
-                        tlen,
-                        Epilogue {
-                            bias: Some(blk.ffn2.b.as_slice()),
-                            se_scale: None,
-                            residual: Some((res_ptr, dim)),
-                            act: Activation::None,
-                            gap_acc: None,
-                        },
-                    );
-                }
-                scratch[0].buf_d = qkv_buf;
-
-                layernorm_rows(lb.b.as_slice(), tlen, dim, final_ln.gamma.as_slice(), final_ln.beta.as_slice(), final_ln.eps, out_hidden);
-                add_inplace(out_hidden, lb.a.as_slice(), tlen * dim);
-            }
-            RecNeck::TinyNeck { .. } => {
-                self.run_neck_single(tlen, bb_c, out_hidden, lb, &mut scratch[0]);
-            }
+fn for_each(pool: Option<&EnginePool>, n: usize, f: impl Fn(usize, usize) + Sync) {
+    if let Some(pool) = pool {
+        pool.par_for(n, f);
+    } else {
+        for i in 0..n {
+            f(0, i);
         }
     }
+}
+
+fn tiny_conv(pool: Option<&EnginePool>, input: &AlignedBuf, out: &mut AlignedBuf, h: usize, w: usize, conv: &DenseConv, act: Activation) {
+    let (ic, oc) = (conv.w.k / 9, conv.w.n);
+    let row = w / 2 * oc;
+    out.ensure_len(h / 2 * row);
+    let dst = out.as_mut_ptr() as usize;
+    let epi = Epilogue::bias_act(conv.bias.as_ref().map(|b| b.as_slice()), act);
+    // Both matched convolutions are 3x3 with stride 2. Tasks write disjoint rows.
+    for_each(pool, h / 2, |_, y| unsafe {
+        conv_dense_row(input.as_ptr(), h, 0, w, ic, &conv.w, 3, 3, 2, 2, 1, 1, y, w / 2, (dst as *mut f32).add(y * row), oc, epi);
+    });
 }
 
 fn add_inplace(dst: &mut [f32], src: &[f32], len: usize) {
@@ -1561,63 +1178,21 @@ unsafe fn add_inplace_avx2(dst: *mut f32, src: *const f32, len: usize) {
     }
 }
 
-fn run_mha_single(
-    qkv: &[f32],
-    t_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f32,
-    out: &mut [f32],
-    mha_buf: &mut AlignedBuf,
-) {
-    let c = num_heads * head_dim;
-    let d_pad = head_dim.div_ceil(8) * 8;
-    mha_buf.ensure_len(3 * t_len * d_pad + 4 * t_len);
-    let buf = mha_buf.as_mut_ptr();
-    let use_avx2 = has_avx2_fma();
-
-    for h in 0..num_heads {
-        unsafe {
-            svtr_mha_head_from_qkv(qkv.as_ptr(), t_len, c, h, head_dim, d_pad, scale, buf, out.as_mut_ptr(), use_avx2);
+impl SvtrBlock {
+    fn attention(&self, pool: Option<&EnginePool>, qkv: &[f32], tlen: usize, out: &mut [f32], scratch: &mut [ThreadScratch]) {
+        let c = self.num_heads * self.head_dim;
+        let d_pad = self.head_dim.div_ceil(8) * 8;
+        let need = 3 * tlen * d_pad + 4 * tlen;
+        for s in &mut scratch[..pool.map_or(1, EnginePool::num_threads)] {
+            s.buf_c.ensure_len(need);
         }
+        let slots = scratch.as_mut_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        let use_avx2 = has_avx2_fma();
+        // Each head writes its own channels and uses only the current worker's scratch.
+        for_each(pool, self.num_heads, |tid, head| unsafe {
+            let buf = &mut (*(slots as *mut ThreadScratch).add(tid)).buf_c;
+            svtr_mha_head_from_qkv(qkv.as_ptr(), tlen, c, head, self.head_dim, d_pad, self.scale, buf.as_mut_ptr(), dst as *mut f32, use_avx2);
+        });
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_mha_par(
-    pool: &EnginePool,
-    qkv: &[f32],
-    t_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f32,
-    out: &mut [f32],
-    scratch: &mut [ThreadScratch],
-) {
-    let c = num_heads * head_dim;
-    let d_pad = head_dim.div_ceil(8) * 8;
-    let nt = pool.num_threads();
-    let need = 3 * t_len * d_pad + 4 * t_len;
-    for s in scratch.iter_mut().take(nt) {
-        s.buf_c.ensure_len(need);
-    }
-    let qkv_addr = qkv.as_ptr() as usize;
-    let out_addr = out.as_mut_ptr() as usize;
-    let s_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_c.as_mut_ptr() as usize).collect();
-    let use_avx2 = has_avx2_fma();
-
-    pool.par_for(num_heads, |tid, h| unsafe {
-        svtr_mha_head_from_qkv(
-            qkv_addr as *const f32,
-            t_len,
-            c,
-            h,
-            head_dim,
-            d_pad,
-            scale,
-            s_ptrs[tid] as *mut f32,
-            out_addr as *mut f32,
-            use_avx2,
-        );
-    });
 }

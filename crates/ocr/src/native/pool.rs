@@ -477,6 +477,19 @@ impl EnginePool {
     }
 }
 
+impl EnginePool {
+    /// Lend each task its worker's scratch for the duration of the call.
+    pub fn par_for_with(&self, scratch: &mut [ThreadScratch], tasks: usize, f: impl Fn(&mut ThreadScratch, usize) + Sync) {
+        assert!(scratch.len() >= self.num_threads());
+        let slots = scratch.as_mut_ptr() as usize;
+        self.par_for(tasks, |tid, task| {
+            // par_for gives each participant an exclusive tid and joins before the slice can move.
+            let slot = unsafe { &mut *(slots as *mut ThreadScratch).add(tid) };
+            f(slot, task);
+        });
+    }
+}
+
 // ---------- Reusable inference arenas ----------
 
 /// Per-thread scratch space for L2-resident tiled stem, FFN, DB head, and CTC execution.

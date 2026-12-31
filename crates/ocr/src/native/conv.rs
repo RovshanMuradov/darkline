@@ -372,6 +372,45 @@ pub(crate) fn conv_dense_nhwc_scalar(
 
 // ---------- Single-Pass AVX2+FMA NHWC Depthwise Conv ----------
 
+struct DwInput<'a> {
+    inp: &'a [f32],
+    in_h: usize,
+    in_w: usize,
+    dw: &'a DwWeights,
+    sh: usize,
+    sw: usize,
+    out_w: usize,
+}
+
+impl DwInput<'_> {
+    // The caller supplies a full writable row, a private accumulator if needed,
+    // and the result of has_avx2_fma() from outside the row loop.
+    #[inline]
+    unsafe fn row(&self, pad: (usize, usize), oy: usize, out: *mut f32, act: Activation, gap: Option<*mut f32>, use_avx2: bool) {
+        let Self { inp, in_h, in_w, dw, sh, sw, out_w } = *self;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe { dw_conv_row_avx2(inp.as_ptr(), in_h, in_w, dw, sh, sw, pad.0, pad.1, oy, out_w, out, act, gap) };
+            return;
+        }
+        let _ = use_avx2;
+        unsafe { dw_conv_row_scalar(inp.as_ptr(), in_h, in_w, dw, sh, sw, pad.0, pad.1, oy, out_w, out, act, gap) };
+    }
+}
+
+fn reduce_gap(gap: &mut [f32], scratch: &[ThreadScratch], nt: usize, pixels: usize) {
+    gap.fill(0.0);
+    for s in scratch.iter().take(nt) {
+        for (d, &v) in gap.iter_mut().zip(&s.gap) {
+            *d += v;
+        }
+    }
+    let inv = 1.0 / pixels as f32;
+    for d in gap {
+        *d *= inv;
+    }
+}
+
 /// Run NHWC depthwise convolution for a single image `[in_h, in_w, C]` -> `[out_h, out_w, C]`,
 /// optionally accumulating channel sums (`gap_out`) in the same pass!
 #[allow(clippy::too_many_arguments)]
@@ -402,77 +441,27 @@ pub(crate) fn dw_conv_nhwc(
         }
     }
 
-    let inp_addr = inp.as_ptr() as usize;
+    let input = DwInput { inp, in_h, in_w, dw: w, sh, sw, out_w };
     let out_addr = out.as_mut_ptr() as usize;
-    let gap_ptrs: Vec<usize> = if compute_gap {
-        scratch.iter_mut().take(nt).map(|s| s.gap.as_mut_ptr() as usize).collect()
-    } else {
-        Vec::new()
-    };
 
     // Group rows into chunks so pool dispatch overhead is negligible even for large H.
     let rows_per_task = (out_h / (nt * 4)).clamp(1, 16);
     let n_tasks = out_h.div_ceil(rows_per_task);
     let use_avx2 = has_avx2_fma();
 
-    pool.par_for(n_tasks, |tid, task| {
+    pool.par_for_with(scratch, n_tasks, |sc, task| {
         let y0 = task * rows_per_task;
         let y1 = (y0 + rows_per_task).min(out_h);
-        let gap_ptr = if compute_gap { Some(gap_ptrs[tid] as *mut f32) } else { None };
+        let gap_ptr = compute_gap.then_some(sc.gap.as_mut_ptr());
         for oy in y0..y1 {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                unsafe {
-                    dw_conv_row_avx2(
-                        inp_addr as *const f32,
-                        in_h,
-                        in_w,
-                        w,
-                        sh,
-                        sw,
-                        pad_top,
-                        pad_left,
-                        oy,
-                        out_w,
-                        (out_addr as *mut f32).add(oy * out_w * c),
-                        act,
-                        gap_ptr,
-                    );
-                }
-                continue;
-            }
-            let _ = use_avx2;
             unsafe {
-                dw_conv_row_scalar(
-                    inp_addr as *const f32,
-                    in_h,
-                    in_w,
-                    w,
-                    sh,
-                    sw,
-                    pad_top,
-                    pad_left,
-                    oy,
-                    out_w,
-                    (out_addr as *mut f32).add(oy * out_w * c),
-                    act,
-                    gap_ptr,
-                );
+                input.row((pad_top, pad_left), oy, (out_addr as *mut f32).add(oy * out_w * c), act, gap_ptr, use_avx2);
             }
         }
     });
 
     if let Some(gap) = gap_out {
-        gap.fill(0.0);
-        for s in scratch.iter().take(nt) {
-            for (d, &v) in gap.iter_mut().zip(s.gap.iter()) {
-                *d += v;
-            }
-        }
-        let inv = 1.0 / (out_h * out_w) as f32;
-        for d in gap.iter_mut() {
-            *d *= inv;
-        }
+        reduce_gap(gap, scratch, nt, out_h * out_w);
     }
 }
 
@@ -500,45 +489,10 @@ pub(crate) fn dw_conv_nhwc_single(
     }
     let gap_ptr = gap_out.as_deref_mut().map(|g| g.as_mut_ptr());
     let use_avx2 = has_avx2_fma();
+    let input = DwInput { inp, in_h, in_w, dw: w, sh, sw, out_w };
     for oy in 0..out_h {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            unsafe {
-                dw_conv_row_avx2(
-                    inp.as_ptr(),
-                    in_h,
-                    in_w,
-                    w,
-                    sh,
-                    sw,
-                    pad_top,
-                    pad_left,
-                    oy,
-                    out_w,
-                    out.as_mut_ptr().add(oy * out_w * c),
-                    act,
-                    gap_ptr,
-                );
-            }
-            continue;
-        }
-        let _ = use_avx2;
         unsafe {
-            dw_conv_row_scalar(
-                inp.as_ptr(),
-                in_h,
-                in_w,
-                w,
-                sh,
-                sw,
-                pad_top,
-                pad_left,
-                oy,
-                out_w,
-                out.as_mut_ptr().add(oy * out_w * c),
-                act,
-                gap_ptr,
-            );
+            input.row((pad_top, pad_left), oy, out.as_mut_ptr().add(oy * out_w * c), act, gap_ptr, use_avx2);
         }
     }
     if let Some(gap) = gap_out {
@@ -1999,6 +1953,101 @@ unsafe fn scale_channels_strip_avx2(src: *const f32, dst: *mut f32, m: usize, c:
 }
 
 /// Tile-pipelined L2-resident fused FFN:
+struct Ffn<'a> {
+    pw1: &'a PackedB,
+    b1: &'a [f32],
+    act1: Activation,
+    pw2: &'a PackedB,
+    b2: &'a [f32],
+    has_res: bool,
+}
+
+impl Ffn<'_> {
+    // Buffers hold rm contiguous pixels each; hidden, out and gap are private to the worker.
+    #[inline]
+    unsafe fn tile(
+        &self,
+        input: *const f32,
+        c_in: usize,
+        hidden: *mut f32,
+        out: *mut f32,
+        rm: usize,
+        gap_acc: Option<*mut f32>,
+    ) {
+        let c_exp = self.pw1.n;
+        unsafe {
+            gemm_packed_tile(input, c_in, self.pw1, hidden, c_exp, rm, Epilogue::bias_act(Some(self.b1), self.act1));
+            gemm_packed_tile(
+                hidden,
+                c_exp,
+                self.pw2,
+                out,
+                self.pw2.n,
+                rm,
+                Epilogue {
+                    bias: Some(self.b2),
+                    se_scale: None,
+                    residual: self.has_res.then_some((input, c_in)),
+                    act: Activation::None,
+                    gap_acc,
+                },
+            );
+        }
+    }
+
+    // Each task owns its output rows. Scratch fits one horizontal chunk or the entire narrow batch.
+    #[inline]
+    unsafe fn dw3x3_rows(
+        &self,
+        input: &DwInput<'_>,
+        rows: std::ops::Range<usize>,
+        chunk_w: Option<usize>,
+        sc: &mut ThreadScratch,
+        out: *mut f32,
+        compute_gap: bool,
+    ) {
+        let DwInput { inp, in_h, in_w, dw, sh, sw, out_w } = *input;
+        let inp = inp.as_ptr();
+        let (y0, y1) = (rows.start, rows.end);
+        let dw_buf = sc.buf_a.as_mut_ptr();
+        let hidden = sc.buf_b.as_mut_ptr();
+        let gap = compute_gap.then_some(sc.gap.as_mut_ptr());
+        let c_out = self.pw2.n;
+        if let Some(chunk_w) = chunk_w {
+            for oy in y0..y1 {
+                let out_row = unsafe { out.add(oy * out_w * c_out) };
+                let mut x0 = 0;
+                while x0 < out_w {
+                    let x1 = (x0 + chunk_w).min(out_w);
+                    unsafe {
+                        dw3x3_row_range(inp, in_h, in_w, dw, sh, sw, oy, x0, x1, dw_buf, Activation::None, None);
+                        self.tile(dw_buf, dw.c, hidden, out_row.add(x0 * c_out), x1 - x0, gap);
+                    }
+                    x0 = x1;
+                }
+            }
+        } else {
+            let rows = y1 - y0;
+            for dy in 0..rows {
+                unsafe {
+                    dw3x3_row_range(
+                        inp, in_h, in_w, dw, sh, sw, y0 + dy, 0, out_w,
+                        dw_buf.add(dy * out_w * dw.c), Activation::None, None,
+                    );
+                }
+            }
+            unsafe { self.tile(dw_buf, dw.c, hidden, out.add(y0 * out_w * c_out), rows * out_w, gap) };
+        }
+    }
+}
+
+fn ffn_chunk_width(out_w: usize, mc_eff: usize) -> Option<usize> {
+    (out_w >= mc_eff).then(|| {
+        let n_x = out_w.div_ceil(mc_eff);
+        (out_w.div_ceil(n_x).div_ceil(12) * 12).min(mc_eff)
+    })
+}
+
 /// `x_mid = se_scale ? inp * se_scale : inp` -> `h = act1(pw1(x_mid) + b1)` -> `out = pw2(h) + b2 + (has_res ? x_mid : 0)`.
 /// Eliminates the full `[M, C_exp]` expansion buffer and eliminates separate Mul/Gelu/Add passes!
 #[allow(clippy::too_many_arguments)]
@@ -2041,70 +2090,28 @@ pub(crate) fn ffn_fused_par(
         }
     }
 
-    let inp_addr = inp.as_ptr() as usize;
     let out_addr = out.as_mut_ptr() as usize;
-    let buf_a_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect();
-    let buf_b_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_b.as_mut_ptr() as usize).collect();
-    let gap_ptrs: Vec<usize> = if compute_gap {
-        scratch.iter_mut().take(nt).map(|s| s.gap.as_mut_ptr() as usize).collect()
-    } else {
-        Vec::new()
-    };
-
+    let ffn = Ffn { pw1, b1, act1, pw2, b2, has_res };
     let tiles = m.div_ceil(mc_eff);
-    pool.par_for(tiles, |tid, ti| {
+    pool.par_for_with(scratch, tiles, |sc, ti| {
         let r0 = ti * mc_eff;
         let rm = (m - r0).min(mc_eff);
-        let in_ptr = unsafe { (inp_addr as *const f32).add(r0 * c_in) };
+        let in_ptr = inp[r0 * c_in..].as_ptr();
         let x_mid_ptr = if let Some(scale) = se_scale {
-            let dst = buf_a_ptrs[tid] as *mut f32;
+            let dst = sc.buf_a.as_mut_ptr();
             unsafe { scale_channels_strip(in_ptr, dst, rm, c_in, scale) };
             dst as *const f32
         } else {
             in_ptr
         };
-        let hidden_ptr = buf_b_ptrs[tid] as *mut f32;
+        let hidden_ptr = sc.buf_b.as_mut_ptr();
         let out_ptr = unsafe { (out_addr as *mut f32).add(r0 * c_out) };
-        let gap_ptr = if compute_gap { Some(gap_ptrs[tid] as *mut f32) } else { None };
-        unsafe {
-            gemm_packed_tile(
-                x_mid_ptr,
-                c_in,
-                pw1,
-                hidden_ptr,
-                c_exp,
-                rm,
-                Epilogue::bias_act(Some(b1), act1),
-            );
-            gemm_packed_tile(
-                hidden_ptr,
-                c_exp,
-                pw2,
-                out_ptr,
-                c_out,
-                rm,
-                Epilogue {
-                    bias: Some(b2),
-                    se_scale: None,
-                    residual: has_res.then_some((x_mid_ptr, c_in)),
-                    act: Activation::None,
-                    gap_acc: gap_ptr,
-                },
-            );
-        }
+        let gap_ptr = compute_gap.then_some(sc.gap.as_mut_ptr());
+        unsafe { ffn.tile(x_mid_ptr, c_in, hidden_ptr, out_ptr, rm, gap_ptr) };
     });
 
     if let Some(gap) = gap_out {
-        gap.fill(0.0);
-        for s in scratch.iter().take(nt) {
-            for (d, &v) in gap.iter_mut().zip(s.gap.iter()) {
-                *d += v;
-            }
-        }
-        let inv = 1.0 / m as f32;
-        for d in gap.iter_mut() {
-            *d *= inv;
-        }
+        reduce_gap(gap, scratch, nt, m);
     }
 }
 
@@ -2132,6 +2139,7 @@ pub(crate) fn ffn_fused_single(
     }
     scratch.buf_b.ensure_len(mc_eff * c_exp);
 
+    let ffn = Ffn { pw1, b1, act1, pw2, b2, has_res };
     let mut r0 = 0usize;
     while r0 < m {
         let rm = (m - r0).min(mc_eff);
@@ -2145,32 +2153,7 @@ pub(crate) fn ffn_fused_single(
         };
         let hidden_ptr = scratch.buf_b.as_mut_ptr();
         let out_ptr = unsafe { out.as_mut_ptr().add(r0 * c_out) };
-        unsafe {
-            gemm_packed_tile(
-                x_mid_ptr,
-                c_in,
-                pw1,
-                hidden_ptr,
-                c_exp,
-                rm,
-                Epilogue::bias_act(Some(b1), act1),
-            );
-            gemm_packed_tile(
-                hidden_ptr,
-                c_exp,
-                pw2,
-                out_ptr,
-                c_out,
-                rm,
-                Epilogue {
-                    bias: Some(b2),
-                    se_scale: None,
-                    residual: has_res.then_some((x_mid_ptr, c_in)),
-                    act: Activation::None,
-                    gap_acc: None,
-                },
-            );
-        }
+        unsafe { ffn.tile(x_mid_ptr, c_in, hidden_ptr, out_ptr, rm, None) };
         r0 += rm;
     }
 }
@@ -2215,117 +2198,27 @@ pub(crate) fn dw3x3_ffn_fused_par(
         }
     }
 
-    let inp_addr = inp.as_ptr() as usize;
+    let input = DwInput { inp, in_h, in_w, dw, sh, sw, out_w };
     let out_addr = out.as_mut_ptr() as usize;
-    let buf_a_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect();
-    let buf_b_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_b.as_mut_ptr() as usize).collect();
-    let gap_ptrs: Vec<usize> = if compute_gap {
-        scratch.iter_mut().take(nt).map(|s| s.gap.as_mut_ptr() as usize).collect()
-    } else {
-        Vec::new()
-    };
 
-    if out_w >= mc_eff {
-        let n_x = out_w.div_ceil(mc_eff);
-        let chunk_w = (out_w.div_ceil(n_x).div_ceil(12) * 12).min(mc_eff);
-        let rows_per_task = (out_h / (nt * 4)).clamp(1, 4);
-        let tasks = out_h.div_ceil(rows_per_task);
-        pool.par_for(tasks, |tid, ti| {
-            let y0 = ti * rows_per_task;
-            let y1 = (y0 + rows_per_task).min(out_h);
-            let dw_buf = buf_a_ptrs[tid] as *mut f32;
-            let hidden_buf = buf_b_ptrs[tid] as *mut f32;
-            let gap_ptr = if compute_gap { Some(gap_ptrs[tid] as *mut f32) } else { None };
-            for oy in y0..y1 {
-                let out_row = unsafe { (out_addr as *mut f32).add(oy * out_w * c_out) };
-                let mut x0 = 0usize;
-                while x0 < out_w {
-                    let x1 = (x0 + chunk_w).min(out_w);
-                    let rm = x1 - x0;
-                    unsafe {
-                        dw3x3_row_range(inp_addr as *const f32, in_h, in_w, dw, sh, sw, oy, x0, x1, dw_buf, Activation::None, None);
-                        gemm_packed_tile(dw_buf, c_in, pw1, hidden_buf, c_exp, rm, Epilogue::bias_act(Some(b1), act1));
-                        gemm_packed_tile(
-                            hidden_buf,
-                            c_exp,
-                            pw2,
-                            out_row.add(x0 * c_out),
-                            c_out,
-                            rm,
-                            Epilogue {
-                                bias: Some(b2),
-                                se_scale: None,
-                                residual: has_res.then_some((dw_buf, c_in)),
-                                act: Activation::None,
-                                gap_acc: gap_ptr,
-                            },
-                        );
-                    }
-                    x0 = x1;
-                }
-            }
-        });
+    let ffn = Ffn { pw1, b1, act1, pw2, b2, has_res };
+    let chunk_w = ffn_chunk_width(out_w, mc_eff);
+    let rows_per_task = if chunk_w.is_some() {
+        (out_h / (nt * 4)).clamp(1, 4)
     } else {
-        let r_batch = (mc_eff / out_w.max(1)).clamp(1, (out_h / nt.max(1)).max(1));
-        let tasks = out_h.div_ceil(r_batch);
-        pool.par_for(tasks, |tid, ti| {
-            let y0 = ti * r_batch;
-            let y1 = (y0 + r_batch).min(out_h);
-            let rows = y1 - y0;
-            let rm = rows * out_w;
-            let dw_buf = buf_a_ptrs[tid] as *mut f32;
-            let hidden_buf = buf_b_ptrs[tid] as *mut f32;
-            let gap_ptr = if compute_gap { Some(gap_ptrs[tid] as *mut f32) } else { None };
-            for dy in 0..rows {
-                unsafe {
-                    dw3x3_row_range(
-                        inp_addr as *const f32,
-                        in_h,
-                        in_w,
-                        dw,
-                        sh,
-                        sw,
-                        y0 + dy,
-                        0,
-                        out_w,
-                        dw_buf.add(dy * out_w * c_in),
-                        Activation::None,
-                        None,
-                    );
-                }
-            }
-            unsafe {
-                gemm_packed_tile(dw_buf, c_in, pw1, hidden_buf, c_exp, rm, Epilogue::bias_act(Some(b1), act1));
-                gemm_packed_tile(
-                    hidden_buf,
-                    c_exp,
-                    pw2,
-                    (out_addr as *mut f32).add(y0 * out_w * c_out),
-                    c_out,
-                    rm,
-                    Epilogue {
-                        bias: Some(b2),
-                        se_scale: None,
-                        residual: has_res.then_some((dw_buf, c_in)),
-                        act: Activation::None,
-                        gap_acc: gap_ptr,
-                    },
-                );
-            }
-        });
-    }
+        (mc_eff / out_w.max(1)).clamp(1, (out_h / nt.max(1)).max(1))
+    };
+    let tasks = out_h.div_ceil(rows_per_task);
+    pool.par_for_with(scratch, tasks, |sc, ti| {
+        let y0 = ti * rows_per_task;
+        let y1 = (y0 + rows_per_task).min(out_h);
+        unsafe {
+            ffn.dw3x3_rows(&input, y0..y1, chunk_w, sc, out_addr as *mut f32, compute_gap);
+        }
+    });
 
     if let Some(gap) = gap_out {
-        gap.fill(0.0);
-        for s in scratch.iter().take(nt) {
-            for (d, &v) in gap.iter_mut().zip(s.gap.iter()) {
-                *d += v;
-            }
-        }
-        let inv = 1.0 / (out_h * out_w) as f32;
-        for d in gap.iter_mut() {
-            *d *= inv;
-        }
+        reduce_gap(gap, scratch, nt, out_h * out_w);
     }
 }
 
@@ -2352,89 +2245,20 @@ pub(crate) fn dw3x3_ffn_fused_single(
     let out_w = in_w.div_ceil(sw);
     let c_in = dw.c;
     let c_exp = pw1.n;
-    let c_out = pw2.n;
     let mc_eff = if c_exp >= 512 { 48 } else if c_exp >= 256 { 72 } else { MC };
     scratch.buf_a.ensure_len(mc_eff * c_in);
     scratch.buf_b.ensure_len(mc_eff * c_exp);
-    let dw_buf = scratch.buf_a.as_mut_ptr();
-    let hidden_buf = scratch.buf_b.as_mut_ptr();
-
-    if out_w >= mc_eff {
-        let n_x = out_w.div_ceil(mc_eff);
-        let chunk_w = (out_w.div_ceil(n_x).div_ceil(12) * 12).min(mc_eff);
-        for oy in 0..out_h {
-            let out_row = unsafe { out.as_mut_ptr().add(oy * out_w * c_out) };
-            let mut x0 = 0usize;
-            while x0 < out_w {
-                let x1 = (x0 + chunk_w).min(out_w);
-                let rm = x1 - x0;
-                unsafe {
-                    dw3x3_row_range(inp.as_ptr(), in_h, in_w, dw, sh, sw, oy, x0, x1, dw_buf, Activation::None, None);
-                    gemm_packed_tile(dw_buf, c_in, pw1, hidden_buf, c_exp, rm, Epilogue::bias_act(Some(b1), act1));
-                    gemm_packed_tile(
-                        hidden_buf,
-                        c_exp,
-                        pw2,
-                        out_row.add(x0 * c_out),
-                        c_out,
-                        rm,
-                        Epilogue {
-                            bias: Some(b2),
-                            se_scale: None,
-                            residual: has_res.then_some((dw_buf, c_in)),
-                            act: Activation::None,
-                            gap_acc: None,
-                        },
-                    );
-                }
-                x0 = x1;
-            }
+    let input = DwInput { inp, in_h, in_w, dw, sh, sw, out_w };
+    let ffn = Ffn { pw1, b1, act1, pw2, b2, has_res };
+    let chunk_w = ffn_chunk_width(out_w, mc_eff);
+    let r_batch = if chunk_w.is_some() { out_h } else { (mc_eff / out_w.max(1)).clamp(1, out_h) };
+    let mut y0 = 0;
+    while y0 < out_h {
+        let y1 = (y0 + r_batch).min(out_h);
+        unsafe {
+            ffn.dw3x3_rows(&input, y0..y1, chunk_w, scratch, out.as_mut_ptr(), false);
         }
-    } else {
-        let r_batch = (mc_eff / out_w.max(1)).clamp(1, out_h);
-        let mut y0 = 0usize;
-        while y0 < out_h {
-            let y1 = (y0 + r_batch).min(out_h);
-            let rows = y1 - y0;
-            let rm = rows * out_w;
-            for dy in 0..rows {
-                unsafe {
-                    dw3x3_row_range(
-                        inp.as_ptr(),
-                        in_h,
-                        in_w,
-                        dw,
-                        sh,
-                        sw,
-                        y0 + dy,
-                        0,
-                        out_w,
-                        dw_buf.add(dy * out_w * c_in),
-                        Activation::None,
-                        None,
-                    );
-                }
-            }
-            unsafe {
-                gemm_packed_tile(dw_buf, c_in, pw1, hidden_buf, c_exp, rm, Epilogue::bias_act(Some(b1), act1));
-                gemm_packed_tile(
-                    hidden_buf,
-                    c_exp,
-                    pw2,
-                    out.as_mut_ptr().add(y0 * out_w * c_out),
-                    c_out,
-                    rm,
-                    Epilogue {
-                        bias: Some(b2),
-                        se_scale: None,
-                        residual: has_res.then_some((dw_buf, c_in)),
-                        act: Activation::None,
-                        gap_acc: None,
-                    },
-                );
-            }
-            y0 = y1;
-        }
+        y0 = y1;
     }
 }
 
@@ -2608,8 +2432,8 @@ unsafe fn maxpool2x2_same_upper_row_avx2(
 /// Pool `[3, in_w, C]` -> `[out_w, C]` where `out_w = in_w / 2` (exact `AveragePool(3x2, s=(3,2))`).
 pub(crate) fn avgpool_3x2_nhwc(inp: &[f32], in_w: usize, c: usize, out: &mut [f32]) {
     let out_w = in_w / 2;
-    debug_assert!(inp.len() >= 3 * in_w * c);
-    debug_assert!(out.len() >= out_w * c);
+    assert!(in_w.checked_mul(c).is_some_and(|row| row <= inp.len() / 3));
+    assert!(out.len() >= out_w * c);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
         unsafe { avgpool_3x2_nhwc_avx2(inp, in_w, c, out) };
@@ -2704,23 +2528,21 @@ pub(crate) fn compute_dw_gap_exact(
         s.gap.resize(c, 0.0);
     }
 
-    let inp_addr = inp.as_ptr() as usize;
-    let gap_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.gap.as_mut_ptr() as usize).collect();
     let rows_per_task = (h / (nt * 4)).clamp(1, 32);
     let tasks = h.div_ceil(rows_per_task);
     let use_avx2 = has_avx2_fma();
 
-    pool.par_for(tasks, |tid, t| {
+    pool.par_for_with(scratch, tasks, |sc, t| {
         let y0 = t * rows_per_task;
         let y1 = (y0 + rows_per_task).min(h);
-        let acc = unsafe { std::slice::from_raw_parts_mut(gap_ptrs[tid] as *mut f32, c) };
+        let acc = &mut sc.gap[..c];
         let mut row_int_sum = vec![0.0f32; c];
         let mut w_eff = vec![0.0f32; c];
         for iy in y0..y1 {
             let ky_lo = (iy + pad + 1).saturating_sub(h);
             let ky_hi = (iy + pad + 1).min(kh);
             let y_int = ky_lo == 0 && ky_hi == kh;
-            let row = unsafe { std::slice::from_raw_parts((inp_addr as *const f32).add(iy * w * c), w * c) };
+            let row = &inp[iy * w * c..(iy + 1) * w * c];
 
             let x_int_start = pad.min(w);
             let x_int_end = w.saturating_sub(pad).max(x_int_start);
@@ -2867,9 +2689,8 @@ pub(crate) fn dw_then_pw_se_fused(
         s.buf_a.ensure_len(w * fpn_c);
     }
 
-    let inp_addr = inp.as_ptr() as usize;
+    let input = DwInput { inp, in_h: h, in_w: w, dw, sh: 1, sw: 1, out_w: w };
     let out_addr = out.as_mut_ptr() as usize;
-    let buf_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect();
     let rows_per_task = (h / (nt * 4)).clamp(1, 8);
     let tasks = h.div_ceil(rows_per_task);
     let use_avx2 = has_avx2_fma();
@@ -2881,29 +2702,13 @@ pub(crate) fn dw_then_pw_se_fused(
         gap_acc: None,
     };
 
-    pool.par_for(tasks, |tid, t| {
+    pool.par_for_with(scratch, tasks, |sc, t| {
         let y0 = t * rows_per_task;
         let y1 = (y0 + rows_per_task).min(h);
-        let row_buf = buf_ptrs[tid] as *mut f32;
+        let row_buf = sc.buf_a.as_mut_ptr();
         for oy in y0..y1 {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                unsafe {
-                    dw_conv_row_avx2(inp_addr as *const f32, h, w, dw, 1, 1, pad, pad, oy, w, row_buf, Activation::None, None);
-                }
-            } else {
-                unsafe {
-                    dw_conv_row_scalar(inp_addr as *const f32, h, w, dw, 1, 1, pad, pad, oy, w, row_buf, Activation::None, None);
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = use_avx2;
-                unsafe {
-                    dw_conv_row_scalar(inp_addr as *const f32, h, w, dw, 1, 1, pad, pad, oy, w, row_buf, Activation::None, None);
-                }
-            }
             unsafe {
+                input.row((pad, pad), oy, row_buf, Activation::None, None, use_avx2);
                 gemm_packed_tile(row_buf, fpn_c, pw, (out_addr as *mut f32).add(oy * w * c_head), c_head, w, epi);
             }
         }
@@ -2934,17 +2739,15 @@ pub(crate) fn lateral_se_plus_up2_fused(
         s.buf_a.ensure_len(fw * fpn_c);
     }
 
-    let inp_addr = inp.as_ptr() as usize;
     let coarse_addr = coarse.as_ptr() as usize;
     let out_addr = out.as_mut_ptr() as usize;
-    let buf_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect();
     let rows_per_task = (fh / (nt * 4)).clamp(1, 8);
     let tasks = fh.div_ceil(rows_per_task);
 
-    pool.par_for(tasks, |tid, t| {
+    pool.par_for_with(scratch, tasks, |sc, t| {
         let y0 = t * rows_per_task;
         let y1 = (y0 + rows_per_task).min(fh);
-        let up_row = buf_ptrs[tid] as *mut f32;
+        let up_row = sc.buf_a.as_mut_ptr();
         let mut last_cy = usize::MAX;
         for fy in y0..y1 {
             let cy = (fy / 2).min(ch - 1);
@@ -2960,7 +2763,7 @@ pub(crate) fn lateral_se_plus_up2_fused(
             }
             unsafe {
                 gemm_packed_tile(
-                    (inp_addr as *const f32).add(fy * fw * in_c),
+                    inp.as_ptr().add(fy * fw * in_c),
                     in_c,
                     w,
                     (out_addr as *mut f32).add(fy * fw * fpn_c),
@@ -3059,13 +2862,12 @@ pub(crate) fn compute_fused_lat_dw_gap_exact(
             s.gap.resize(in_c, 0.0);
         }
         let p2_addr = p2.as_ptr() as usize;
-        let gap_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.gap.as_mut_ptr() as usize).collect();
         let rows_per_task = (int_h / (nt * 4)).clamp(1, 32);
         let tasks = int_h.div_ceil(rows_per_task);
-        pool.par_for(tasks, |tid, t| {
+        pool.par_for_with(scratch, tasks, |sc, t| {
             let y0 = int_y0 + t * rows_per_task;
             let y1 = (y0 + rows_per_task).min(int_y1);
-            let acc = unsafe { std::slice::from_raw_parts_mut(gap_ptrs[tid] as *mut f32, in_c) };
+            let acc = &mut sc.gap[..in_c];
             for iy in y0..y1 {
                 let row = unsafe {
                     std::slice::from_raw_parts((p2_addr as *const f32).add((iy * w0 + int_x0) * in_c), int_w * in_c)
@@ -3268,9 +3070,6 @@ pub(crate) fn fused_lat_up2_pan_head(
     let p2_addr = p2.as_ptr() as usize;
     let o3_addr = out3.as_ptr() as usize;
     let pan_addr = pan_out.as_mut_ptr() as usize;
-    let up_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_a.as_mut_ptr() as usize).collect();
-    let ring_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_b.as_mut_ptr() as usize).collect();
-    let dw_ptrs: Vec<usize> = scratch.iter_mut().take(nt).map(|s| s.buf_c.as_mut_ptr() as usize).collect();
 
     // Tall full-width strips minimize vertical halo recomputation while keeping all `nt` cores busy!
     let strip_h = h0.div_ceil(nt).clamp(16, 64);
@@ -3278,12 +3077,12 @@ pub(crate) fn fused_lat_up2_pan_head(
     let use_avx2 = has_avx2_fma();
     let epi_pw = Epilogue::bias_act(None, Activation::None);
 
-    pool.par_for(n_strips, |tid, si| {
+    pool.par_for_with(scratch, n_strips, |sc, si| {
         let y0 = si * strip_h;
         let y1 = (y0 + strip_h).min(h0);
-        let up_row = up_ptrs[tid] as *mut f32;
-        let ring = ring_ptrs[tid] as *mut f32;
-        let dw_row = dw_ptrs[tid] as *mut f32;
+        let up_row = sc.buf_a.as_mut_ptr();
+        let ring = sc.buf_b.as_mut_ptr();
+        let dw_row = sc.buf_c.as_mut_ptr();
 
         let mut next_iy = y0.saturating_sub(pad);
         let mut last_cy = usize::MAX;
@@ -3406,24 +3205,19 @@ impl DualConvTranspose {
             ct1_b4.as_mut_slice()[q * c_head..(q + 1) * c_head].copy_from_slice(b1);
         }
 
-        // W2 as [K = c_head, N = 4] and row-major [4, c_head] where q = c * 2 + d
-        let mut mat2 = vec![0.0f32; c_head * 4];
+        // W2 already has shape [c_head, 4]; the x86 dot products also need its transpose.
+        let w2 = &w2[..4 * c_head];
+        let ct2_w = PackedB::from_matmul_kn(w2, c_head, 4, PanelWidth::N16);
         #[cfg(target_arch = "x86_64")]
-        let mut ct2_w_rm = AlignedBuf::zeroed(4 * c_head);
-        for ic in 0..c_head {
-            for c in 0..2 {
-                for d in 0..2 {
-                    let q = c * 2 + d;
-                    let v = w2[(ic * 2 + c) * 2 + d];
-                    mat2[ic * 4 + q] = v;
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        ct2_w_rm.as_mut_slice()[q * c_head + ic] = v;
-                    }
+        let ct2_w_rm = {
+            let mut transposed = AlignedBuf::zeroed(4 * c_head);
+            for ic in 0..c_head {
+                for q in 0..4 {
+                    transposed.as_mut_slice()[q * c_head + ic] = w2[ic * 4 + q];
                 }
             }
-        }
-        let ct2_w = PackedB::from_matmul_kn(&mat2, c_head, 4, PanelWidth::N16);
+            transposed
+        };
         DualConvTranspose {
             c_head,
             ct1_w,

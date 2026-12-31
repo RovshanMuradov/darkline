@@ -19,12 +19,12 @@ use crate::ImageRef;
 pub(crate) struct DenseConv {
     pub w: PackedB,
     pub bias: Option<AlignedBuf>,
-    pub oc: usize,
 }
 
+const SE_MID: usize = 128;
+pub(crate) const GAP_CHANNELS: usize = 512;
+
 pub(crate) struct SeBlock {
-    pub c: usize,
-    pub mid: usize,
     pub fc1_w: Vec<f32>, // [mid, c]
     pub fc1_b: Vec<f32>, // [mid]
     pub fc2_w: Vec<f32>, // [c, mid]
@@ -37,23 +37,20 @@ impl SeBlock {
     /// Evaluate SE MLP on a single `[c]` GAP vector -> `out[c]`.
     /// When `add_one` is true (FPN SE-Add folding), computes `1.0 + HardSigmoid(...)`.
     pub fn eval(&self, gap: &[f32], out: &mut [f32], add_one: bool) {
-        let mut mid_buf = [0.0f32; 128];
-        let mid_slice = if self.mid <= mid_buf.len() {
-            &mut mid_buf[..self.mid]
-        } else {
-            // Unreachable for PP-OCRv6 (max mid = 96), safe fallback.
-            unreachable!("SE mid > 128")
-        };
+        let c = self.fc2_b.len();
+        let mid = self.fc1_b.len();
+        let mut mid_buf = [0.0f32; SE_MID];
+        let mid_slice = &mut mid_buf[..mid];
         for (m, dst) in mid_slice.iter_mut().enumerate() {
-            let row = &self.fc1_w[m * self.c..(m + 1) * self.c];
+            let row = &self.fc1_w[m * c..(m + 1) * c];
             let mut acc = self.fc1_b[m];
             for (w, &g) in row.iter().zip(gap.iter()) {
                 acc += w * g;
             }
             *dst = acc.max(0.0);
         }
-        for (o, dst) in out.iter_mut().enumerate().take(self.c) {
-            let row = &self.fc2_w[o * self.mid..(o + 1) * self.mid];
+        for (o, dst) in out.iter_mut().enumerate().take(c) {
+            let row = &self.fc2_w[o * mid..(o + 1) * mid];
             let mut acc = self.fc2_b[o];
             for (w, &mv) in row.iter().zip(mid_slice.iter()) {
                 acc += w * mv;
@@ -113,9 +110,9 @@ impl StemV6 {
         let h2 = h / 2;
         let w2 = w / 2;
         let w4 = w / 4;
-        let c0 = self.conv0.oc;
-        let c_mid = self.conv1.oc;
-        let c1 = self.conv4.oc;
+        let c0 = self.conv0.w.n;
+        let c_mid = self.conv1.w.n;
+        let c1 = self.conv4.w.n;
 
         // 4-row rolling rings (`y & 3`) keep active working set tiny and L2-resident!
         // `buf_a`: `c1_ring[4, w2, c_mid]` + `c3_batch[3, w4, c0]` (3 rows => `3*w4` divisible by 6!)
@@ -258,9 +255,9 @@ impl StemV6 {
         let h2 = h / 2;
         let w2 = w / 2;
         let w4 = w / 4;
-        let c0 = self.conv0.oc;
-        let c_mid = self.conv1.oc;
-        let c1 = self.conv4.oc;
+        let c0 = self.conv0.w.n;
+        let c_mid = self.conv1.w.n;
+        let c1 = self.conv4.w.n;
 
         let y2_start = (2 * y4_0).saturating_sub(1);
         let y2_end = (2 * (y4_1 - 1) + 2).min(h2);
@@ -420,9 +417,9 @@ impl StemV6 {
         let w2 = w / 2;
         let h4 = h / 4;
         let w4 = w / 4;
-        let c0 = self.conv0.oc;
-        let c_mid = self.conv1.oc;
-        let c1 = self.conv4.oc;
+        let c0 = self.conv0.w.n;
+        let c_mid = self.conv1.w.n;
+        let c1 = self.conv4.w.n;
         let tw4 = x4_1 - x4_0;
 
         let x2_start = (2 * x4_0).saturating_sub(1);
@@ -620,8 +617,8 @@ impl BackboneBlock {
 
         if let Some(se) = &self.se {
             mid.ensure_len(out_h * out_w * c_in);
-            let mut gap_buf = [0.0f32; 512];
-            let mut scale_buf = [0.0f32; 512];
+            let mut gap_buf = [0.0f32; GAP_CHANNELS];
+            let mut scale_buf = [0.0f32; GAP_CHANNELS];
             dw_conv_nhwc(
                 pool,
                 inp,
@@ -684,7 +681,6 @@ impl BackboneBlock {
     /// Parallel ping-pong execution using ONLY 2 buffers (`cur` holds input on entry and output on exit):
     /// - Non-SE: fused single-pass `DW 3x3 -> FFN` (`cur -> alt`) + O(1) swap -> zero `mid` traffic!
     /// - SE: `DW(cur -> alt, GAP) -> SE -> FFN(alt -> cur)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn run_par_pingpong(
         &self,
         pool: &EnginePool,
@@ -692,7 +688,6 @@ impl BackboneBlock {
         alt: &mut AlignedBuf,
         in_h: usize,
         in_w: usize,
-        gap_out: Option<&mut [f32]>,
         scratch: &mut [ThreadScratch],
     ) -> (usize, usize) {
         let out_h = in_h.div_ceil(self.sh);
@@ -702,8 +697,8 @@ impl BackboneBlock {
 
         if let Some(se) = &self.se {
             alt.ensure_len(out_h * out_w * c_in);
-            let mut gap_buf = [0.0f32; 512];
-            let mut scale_buf = [0.0f32; 512];
+            let mut gap_buf = [0.0f32; GAP_CHANNELS];
+            let mut scale_buf = [0.0f32; GAP_CHANNELS];
             dw_conv_nhwc(
                 pool,
                 cur.as_slice(),
@@ -736,7 +731,7 @@ impl BackboneBlock {
                 self.pw2_b.as_slice(),
                 self.has_res,
                 cur.as_mut_slice(),
-                gap_out,
+                None,
                 scratch,
             );
         } else {
@@ -756,7 +751,7 @@ impl BackboneBlock {
                 self.pw2_b.as_slice(),
                 self.has_res,
                 alt.as_mut_slice(),
-                gap_out,
+                None,
                 scratch,
             );
             std::mem::swap(cur, alt);
@@ -781,8 +776,8 @@ impl BackboneBlock {
 
         if let Some(se) = &self.se {
             alt.ensure_len(out_h * out_w * c_in);
-            let mut gap_buf = [0.0f32; 512];
-            let mut scale_buf = [0.0f32; 512];
+            let mut gap_buf = [0.0f32; GAP_CHANNELS];
+            let mut scale_buf = [0.0f32; GAP_CHANNELS];
             dw_conv_nhwc_single(
                 cur.as_slice(),
                 in_h,
@@ -942,6 +937,16 @@ pub(crate) fn match_conv(c: &mut Cursor<'_>, expected_in: &str, allow_squeeze_bn
         return None;
     }
     let (oc, ic_g, kh, kw) = (w_dims[0], w_dims[1], w_dims[2], w_dims[3]);
+    // Keep channel products and the packed tiles representable on 32-bit targets.
+    // The widest v6 expansion is 768; larger graphs go through the general runtime.
+    if oc > 2 * GAP_CHANNELS || ic_g > 2 * GAP_CHANNELS || kh > 7 || kw > 7 {
+        return None;
+    }
+    if let Some(kernel) = n.attr_ints("kernel_shape")
+        && kernel != [kh as i64, kw as i64]
+    {
+        return None;
+    }
     let group = usize::try_from(n.attr_i("group").unwrap_or(1)).ok()?;
     let is_dw = if group == 1 {
         false
@@ -952,27 +957,27 @@ pub(crate) fn match_conv(c: &mut Cursor<'_>, expected_in: &str, allow_squeeze_bn
     };
     let ic = if is_dw { oc } else { ic_g };
     let strides = n.attr_ints("strides").unwrap_or(&[1, 1]);
-    if strides.len() != 2 {
-        return None;
-    }
-    let (sh, sw) = (usize::try_from(strides[0]).ok()?, usize::try_from(strides[1]).ok()?);
-
-    let (pad_top, pad_left) = match n.attr_s("auto_pad") {
-        Some("SAME_UPPER") => {
-            if kh == 2 && kw == 2 && sh == 1 && sw == 1 {
-                (0, 0)
-            } else {
-                return None;
-            }
-        }
-        None | Some("NOTSET") => {
-            let pads = n.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
-            if pads.len() != 4 || pads[0] != pads[2] || pads[1] != pads[3] {
-                return None;
-            }
-            (usize::try_from(pads[0]).ok()?, usize::try_from(pads[1]).ok()?)
-        }
+    // Only 3x3 layers downsample. All other kernels preserve the spatial extent.
+    let (sh, sw) = match strides {
+        [1, 1] => (1, 1),
+        [2, 1] if (kh, kw) == (3, 3) => (2, 1),
+        [2, 2] if (kh, kw) == (3, 3) => (2, 2),
         _ => return None,
+    };
+
+    let pads = n.attr_ints("pads").unwrap_or(&[0; 4]);
+    let auto_pad = n.attr_s("auto_pad").unwrap_or("NOTSET");
+    let (pad_top, pad_left) = if (kh, kw) == (2, 2) {
+        if auto_pad != "SAME_UPPER" || pads != [0; 4] {
+            return None;
+        }
+        (0, 0)
+    } else {
+        let (y, x) = ((kh / 2) as i64, (kw / 2) as i64);
+        if auto_pad != "NOTSET" || pads != [y, x, y, x] {
+            return None;
+        }
+        (kh / 2, kw / 2)
     };
 
     let mut w = w_slice.to_vec();
@@ -1048,7 +1053,7 @@ pub(crate) fn pack_dense_conv(rc: RawConv) -> Option<DenseConv> {
     let panel = PanelWidth::auto_kn(rc.ic * rc.kh * rc.kw, rc.oc);
     let w = PackedB::from_conv_oihw(&rc.w, rc.oc, rc.ic, rc.kh, rc.kw, panel);
     let bias = rc.bias.map(|b| AlignedBuf::from_slice(&b));
-    Some(DenseConv { w, bias, oc: rc.oc })
+    Some(DenseConv { w, bias })
 }
 
 pub(crate) fn match_relu(c: &mut Cursor<'_>, expected_in: &str) -> Option<String> {
@@ -1151,7 +1156,9 @@ pub(crate) fn match_add_pair(c: &mut Cursor<'_>, a: &str, b: &str) -> Option<Str
 pub(crate) fn match_se(c: &mut Cursor<'_>, x_name: &str, c_ch: usize, expect_add: bool) -> Option<(SeBlock, String)> {
     let pool = c.peek()?;
     let pool_out = if pool.op_type == "ReduceMean" {
-        if pool.inputs.len() != 1 || pool.inputs[0] != x_name || pool.attr_ints("axes") != Some(&[2, 3]) {
+        if pool.inputs.len() != 1 || pool.inputs[0] != x_name || pool.attr_ints("axes") != Some(&[2, 3])
+            || pool.attr_i("keepdims").unwrap_or(1) != 1
+        {
             return None;
         }
         let out = pool.outputs[0].clone();
@@ -1169,7 +1176,7 @@ pub(crate) fn match_se(c: &mut Cursor<'_>, x_name: &str, c_ch: usize, expect_add
     };
 
     let fc1 = match_conv(c, &pool_out, false)?;
-    if fc1.is_dw || fc1.kh != 1 || fc1.kw != 1 || fc1.ic != c_ch {
+    if fc1.is_dw || fc1.kh != 1 || fc1.kw != 1 || fc1.ic != c_ch || fc1.oc > SE_MID {
         return None;
     }
     let mid = fc1.oc;
@@ -1200,8 +1207,6 @@ pub(crate) fn match_se(c: &mut Cursor<'_>, x_name: &str, c_ch: usize, expect_add
     };
 
     let se = SeBlock {
-        c: c_ch,
-        mid,
         fc1_w: fc1.w,
         fc1_b: fc1.bias.unwrap_or_else(|| vec![0.0; mid]),
         fc2_w: fc2.w,
@@ -1215,20 +1220,20 @@ pub(crate) fn match_se(c: &mut Cursor<'_>, x_name: &str, c_ch: usize, expect_add
 /// Match `StemV6` starting from input `x_name`.
 pub(crate) fn match_stem_v6(c: &mut Cursor<'_>, x_name: &str) -> Option<(StemV6, String)> {
     let rc0 = match_conv(c, x_name, false)?;
-    if rc0.kh != 3 || rc0.kw != 3 || rc0.sh != 2 || rc0.sw != 2 || rc0.ic != 3 {
+    if rc0.kh != 3 || rc0.kw != 3 || rc0.sh != 2 || rc0.sw != 2 || rc0.ic != 3 || rc0.oc > 128 {
         return None;
     }
     let c0 = rc0.oc;
     let r0 = match_relu(c, &rc0.out_name)?;
 
     let rc1 = match_conv(c, &r0, false)?;
-    if rc1.kh != 2 || rc1.kw != 2 || rc1.sh != 1 || rc1.sw != 1 || rc1.ic != c0 {
+    if rc1.kh != 2 || rc1.kw != 2 || rc1.ic != c0 || rc1.oc > 128 {
         return None;
     }
     let r1 = match_relu(c, &rc1.out_name)?;
 
     let rc2 = match_conv(c, &r1, false)?;
-    if rc2.kh != 2 || rc2.kw != 2 || rc2.sh != 1 || rc2.sw != 1 || rc2.oc != c0 {
+    if rc2.kh != 2 || rc2.kw != 2 || rc2.ic != rc1.oc || rc2.oc != c0 {
         return None;
     }
     let r2 = match_relu(c, &rc2.out_name)?;
@@ -1239,6 +1244,8 @@ pub(crate) fn match_stem_v6(c: &mut Cursor<'_>, x_name: &str) -> Option<(StemV6,
         || mp.attr_ints("kernel_shape") != Some(&[2, 2])
         || mp.attr_ints("strides") != Some(&[1, 1])
         || mp.attr_s("auto_pad") != Some("SAME_UPPER")
+        || mp.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4]
+        || mp.attr_ints("dilations").unwrap_or(&[1, 1]) != [1, 1]
     {
         return None;
     }
@@ -1254,7 +1261,7 @@ pub(crate) fn match_stem_v6(c: &mut Cursor<'_>, x_name: &str) -> Option<(StemV6,
     let r3 = match_relu(c, &rc3.out_name)?;
 
     let rc4 = match_conv(c, &r3, false)?;
-    if rc4.kh != 1 || rc4.kw != 1 || rc4.sh != 1 || rc4.sw != 1 || rc4.ic != c0 {
+    if rc4.kh != 1 || rc4.kw != 1 || rc4.ic != c0 {
         return None;
     }
     let r4 = match_relu(c, &rc4.out_name)?;
@@ -1272,7 +1279,7 @@ pub(crate) fn match_stem_v6(c: &mut Cursor<'_>, x_name: &str) -> Option<(StemV6,
 /// Match one `BackboneBlock` (`ResBlock` with or without SE, or `DownBlock`).
 pub(crate) fn match_backbone_block(c: &mut Cursor<'_>, x_name: &str, expected_c_in: usize) -> Option<(BackboneBlock, String, usize)> {
     let dw_raw = match_conv(c, x_name, false)?;
-    if !dw_raw.is_dw || dw_raw.kh != 3 || dw_raw.kw != 3 || dw_raw.ic != expected_c_in || dw_raw.pad_top != 1 || dw_raw.pad_left != 1 {
+    if !dw_raw.is_dw || dw_raw.kh != 3 || dw_raw.kw != 3 || dw_raw.ic != expected_c_in || expected_c_in > GAP_CHANNELS {
         return None;
     }
     let sh = dw_raw.sh;
@@ -1295,11 +1302,11 @@ pub(crate) fn match_backbone_block(c: &mut Cursor<'_>, x_name: &str, expected_c_
     }
     let gelu_out = match_gelu(c, &pw1.out_name)?;
     let pw2 = match_conv(c, &gelu_out, false)?;
-    if pw2.is_dw || pw2.kh != 1 || pw2.kw != 1 || pw2.ic != pw1.oc {
+    if pw2.is_dw || pw2.kh != 1 || pw2.kw != 1 || pw2.ic != pw1.oc || pw2.oc > GAP_CHANNELS {
         return None;
     }
     let c_out = pw2.oc;
-    let pw2_out = pw2.out_name.clone();
+    let pw2_out = pw2.out_name;
 
     // Optional Residual Add(x_mid, pw2_out)
     let (has_res, out_name) = if c.peek().is_some_and(|n| {
@@ -1319,10 +1326,11 @@ pub(crate) fn match_backbone_block(c: &mut Cursor<'_>, x_name: &str, expected_c_
     // PW1 (with GELU) stays on `PanelWidth::auto(oc)` (N16 for all 16-divisible expansion widths)
     // so every PW1 layer executes the single-call fused `ukernel_6x16_bias_gelu_store_asm`!
     // PW2 uses hybrid `auto_kn` (N24 for K<=256, N16 with L1d-pinned KC_N16=384 for K>256).
+    let bias = |values: Option<&[f32]>, n| values.map_or_else(|| AlignedBuf::zeroed(n), AlignedBuf::from_slice);
     let pw1_w = PackedB::from_conv_oihw(&pw1.w, pw1.oc, pw1.ic, 1, 1, PanelWidth::auto(pw1.oc));
-    let pw1_b = AlignedBuf::from_slice(&pw1.bias.unwrap_or_else(|| vec![0.0; pw1.oc]));
+    let pw1_b = bias(pw1.bias.as_deref(), pw1.oc);
     let pw2_w = PackedB::from_conv_oihw(&pw2.w, pw2.oc, pw2.ic, 1, 1, PanelWidth::auto_kn(pw2.ic, pw2.oc));
-    let pw2_b = AlignedBuf::from_slice(&pw2.bias.unwrap_or_else(|| vec![0.0; pw2.oc]));
+    let pw2_b = bias(pw2.bias.as_deref(), pw2.oc);
 
     Some((
         BackboneBlock { dw, sh, sw, se, pw1_w, pw1_b, pw2_w, pw2_b, has_res },

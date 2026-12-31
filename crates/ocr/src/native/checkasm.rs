@@ -25,7 +25,7 @@ use crate::native::math::{
 };
 use crate::native::pool::{AlignedBuf, EnginePool, ThreadScratch};
 use crate::native::rec::{crop_line_nhwc, crop_line_nhwc_scalar};
-use crate::paddle::{convex_hull, quad_mean_score, quad_mean_score_scalar, Strip};
+use crate::paddle::{convex_hull, quad_mean_score, quad_mean_score_scalar, region_from_pixels_fast, Strip};
 use crate::types::{Point, Quad};
 
 // ---------- Deterministic PRNG & Canary Buffer ----------
@@ -80,12 +80,14 @@ impl CanaryF32 {
     fn new(len: usize, unalign: usize) -> Self {
         let canary = f32::from_bits(CANARY_F32_BITS);
         let offset = GUARD + unalign;
-        let mut buf = vec![canary; offset + len + GUARD];
-        // Initialize payload to sentinel too so untouched stride gaps are caught!
-        for v in &mut buf[offset..offset + len] {
-            *v = canary;
-        }
+        let buf = vec![canary; offset + len + GUARD];
         CanaryF32 { buf, offset, len }
+    }
+
+    fn new_zeroed(len: usize, unalign: usize) -> Self {
+        let mut c = Self::new(len, unalign);
+        c.payload_mut().fill(0.0);
+        c
     }
 
     fn new_filled(data: &[f32], unalign: usize) -> Self {
@@ -169,7 +171,7 @@ fn checkasm_gemm_asm_6x16_and_4x24_adversarial() {
 
                     let mut out_actual = CanaryF32::new(m * ldc, unalign_c);
                     let mut out_ref = CanaryF32::new(m * ldc, 0);
-                    let mut gap_actual = CanaryF32::new_filled(&vec![0.0; n], 1);
+                    let mut gap_actual = CanaryF32::new_zeroed(n, 1);
                     let mut gap_ref = vec![0.0f32; n];
 
                     let epi_actual = Epilogue {
@@ -295,11 +297,8 @@ fn checkasm_gemm_asm_6x16_and_4x24_adversarial() {
                             CanaryF32::new(m * ldc, 2)
                         };
                         let mut out_ref = vec![0.0f32; m * ldc];
-                        let res_ptr = if in_place {
-                            out_a.payload().as_ptr()
-                        } else {
-                            res_init.as_ptr()
-                        };
+                        let dst = out_a.payload_mut().as_mut_ptr();
+                        let res_ptr = if in_place { dst.cast_const() } else { res_init.as_ptr() };
                         let epi_a = Epilogue {
                             bias: use_bias.then_some(bias.as_slice()),
                             se_scale: None,
@@ -315,7 +314,7 @@ fn checkasm_gemm_asm_6x16_and_4x24_adversarial() {
                             gap_acc: None,
                         };
                         unsafe {
-                            gemm_packed_tile(a_buf.payload().as_ptr(), k, &packed, out_a.payload_mut().as_mut_ptr(), ldc, m, epi_a);
+                            gemm_packed_tile(a_buf.payload().as_ptr(), k, &packed, dst, ldc, m, epi_a);
                             gemm_packed_tile_scalar(a_buf.payload().as_ptr(), k, &packed, out_ref.as_mut_ptr(), ldc, m, epi_ref);
                         }
                         let ctx = format!("fused_asm {panel:?} m={m} n={n} k={k} b={use_bias} r={use_res} ip={in_place} act={act:?}");
@@ -398,7 +397,7 @@ fn checkasm_math_accuracy_and_simd_parity() {
     for i in -1000..=1000 {
         xs.push(i as f32 * 0.01);
     }
-    xs.extend_from_slice(&[-100.0, -88.0, -87.3, -20.0, -4.0, -0.0, 0.0, 1e-7, 4.0, 20.0, 80.0]);
+    xs.extend_from_slice(&[-100.0, -88.0, -87.3, -20.0, -4.0, -0.0, 0.0, 1e-7, 4.0, 20.0, 80.0, 88.5, 88.72283, 88.72284, 89.0]);
 
     for &x in &xs {
         let e = erf_scalar(x);
@@ -435,8 +434,10 @@ fn checkasm_math_accuracy_and_simd_parity() {
                 _mm256_storeu_ps(out.as_mut_ptr(), avx2_exp_ps(v));
                 for j in 0..8 {
                     let x = xs[i + j];
-                    if x < 85.0 {
-                        let r = x.exp();
+                    let r = x.exp();
+                    if r.is_infinite() {
+                        assert_eq!(out[j], r);
+                    } else {
                         assert!((out[j] - r).abs() <= 1e-6 + 2e-6 * r, "exp({x}): got {} ref {r}", out[j]);
                     }
                 }
@@ -512,7 +513,7 @@ fn checkasm_math_accuracy_and_simd_parity() {
         assert!((se - se_ref).abs() <= 1e-5 + 2e-6 * se_ref, "sum_exp len={len}: {se} vs {se_ref}");
 
         let mut sm_a = CanaryF32::new_filled(&data, len % 4);
-        let mut sm_ref = data.clone();
+        let mut sm_ref = data;
         softmax_inplace(sm_a.payload_mut());
         softmax_inplace_scalar(&mut sm_ref);
         sm_a.check_canaries(&format!("softmax len={len}"));
@@ -613,7 +614,7 @@ fn checkasm_depthwise_conv_all_kernels_and_gap() {
 
         let mut out_a = CanaryF32::new(out_h * out_w * c, 3);
         let mut out_ref = vec![0.0f32; out_h * out_w * c];
-        let mut gap_a = CanaryF32::new_filled(&vec![0.0; c], 1);
+        let mut gap_a = CanaryF32::new_zeroed(c, 1);
         let mut gap_ref = vec![0.0f32; c];
 
         dw_conv_nhwc(&pool, &inp, h, w, &dw, sh, sw, pt, pl, out_h, out_w, out_a.payload_mut(), act, Some(gap_a.payload_mut()), &mut scratch);
@@ -802,7 +803,7 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
         let pw2 = PackedB::from_matmul_kn(&w2, cexp, cin, PanelWidth::N16);
 
         let mut out_a = CanaryF32::new(m * cin, 2);
-        let mut gap_a = CanaryF32::new_filled(&vec![0.0; cin], 1);
+        let mut gap_a = CanaryF32::new_zeroed(cin, 1);
         ffn_fused_par(&pool, &inp, m, cin, Some(&se), &pw1, &b1, Activation::Gelu, &pw2, &b2, true, out_a.payload_mut(), Some(gap_a.payload_mut()), &mut scratch);
         out_a.check_canaries("ffn_fused");
         gap_a.check_canaries("ffn_fused gap");
@@ -810,9 +811,10 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
         // Unfused scalar oracle
         let mut out_ref = vec![0.0f32; m * cin];
         let mut gap_ref = vec![0.0f32; cin];
+        let mut x_mid = vec![0.0f32; cin];
+        let mut h = vec![0.0f32; cexp];
         for r in 0..m {
-            let x_mid: Vec<f32> = (0..cin).map(|c| inp[r * cin + c] * se[c]).collect();
-            let mut h = vec![0.0f32; cexp];
+            for c in 0..cin { x_mid[c] = inp[r * cin + c] * se[c]; }
             for o in 0..cexp {
                 let mut s = b1[o];
                 for i in 0..cin { s += x_mid[i] * w1[i * cexp + o]; }
@@ -831,10 +833,10 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
     }
 
     // Page-wide zero-logit MC=96 CTC + online softmax vs naive MatMul + Softmax + argmax
-    // Covers: tiny 1-row, partial tiles, multi-MC_CTC=96 (103 rows!), extreme -50 logits (-24 skip!), and ties.
-    for &(total_t, k, c_dict) in &[(1usize, 13usize, 17usize), (19, 80, 257), (37, 120, 67), (103, 120, 145)] {
+    // Two full 96-row tiles plus a tail, deep valleys, and tied winners in different panels.
+    for &(total_t, k, c_dict) in &[(1usize, 13usize, 17usize), (19, 80, 257), (37, 120, 67), (193, 120, 145)] {
         let hidden = rng.vec_f32(total_t * k, -1.0, 1.0);
-        let w_raw = rng.vec_f32(k * c_dict, -0.5, 0.5);
+        let mut w_raw = rng.vec_f32(k * c_dict, -0.5, 0.5);
         let mut bias = rng.vec_f32(c_dict, -0.5, 0.5);
         // Inject sharp peaks and deep valleys (-45.0) to stress the `-24.0` skip threshold!
         if c_dict > 50 {
@@ -844,6 +846,12 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
             bias[5] += 18.0;
             bias[c_dict - 3] += 18.0;
         }
+        if total_t == 193 {
+            bias[c_dict - 3] = bias[5];
+            for row in w_raw.chunks_exact_mut(c_dict) {
+                row[c_dict - 3] = row[5];
+            }
+        }
         let w_ctc = PackedB::from_matmul_kn(&w_raw, k, c_dict, PanelWidth::N16);
         let mut is_start = vec![false; total_t];
         is_start[0] = true;
@@ -852,7 +860,7 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
 
         let mut cls_buf = vec![CANARY_U32; GUARD + total_t + GUARD];
         let mut prob_a = CanaryF32::new(total_t, 1);
-        ctc_argmax_cond_softmax(&pool, &hidden, &w_ctc, &bias, total_t, &is_start, &mut cls_buf[GUARD..GUARD + total_t], prob_a.payload_mut(), &mut scratch);
+        ctc_argmax_cond_softmax(&pool, &hidden, &w_ctc, &bias, total_t, &is_start, &mut cls_buf[GUARD..GUARD + total_t], prob_a.payload_mut(), &mut scratch, &crate::CancelToken::new());
 
         prob_a.check_canaries("ctc probs");
         assert!(cls_buf[..GUARD].iter().all(|&v| v == CANARY_U32), "ctc cls pre-canary");
@@ -861,9 +869,9 @@ fn checkasm_pool_resize_dual_ct_ln_mha_ffn_ctc() {
         let cls = &cls_buf[GUARD..GUARD + total_t];
         let probs = prob_a.payload();
         let mut prev = 0u32;
+        let mut logits = vec![0.0f32; c_dict];
         for t in 0..total_t {
             if is_start[t] { prev = 0; }
-            let mut logits = vec![0.0f32; c_dict];
             for o in 0..c_dict {
                 let mut s = bias[o];
                 for i in 0..k { s += hidden[t * k + i] * w_raw[i * c_dict + o]; }
@@ -1131,7 +1139,6 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
         DenseConv {
             w: PackedB::from_conv_oihw(&w, oc, ic, kh, kw, PanelWidth::auto(oc)),
             bias: Some(AlignedBuf::from_slice(&b)),
-            oc,
         }
     };
     let stem = StemV6 {
@@ -1202,7 +1209,7 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
         }
     }
 
-    // 3. Analytical scanline `quad_mean_score` vs `quad_mean_score_scalar` + `sum_f32_slice`
+    // 3. Analytical scanline `quad_mean_score` vs `quad_mean_score_scalar`
     {
         let (w, h) = (137usize, 113usize);
         let prob = rng.vec_f32(w * h, 0.0, 1.0);
@@ -1235,10 +1242,12 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
             let (sc_fast, n_fast) = quad_mean_score(&prob, w, h, &q);
             let (sc_ref, n_ref) = quad_mean_score_scalar(&prob, w, h, &q);
             assert_eq!(n_fast, n_ref, "quad_mean_score count mismatch case={case}");
-            assert!((sc_fast - sc_ref).abs() <= 1e-5, "quad_mean_score val mismatch case={case}: {sc_fast} vs {sc_ref}");
+            assert_eq!(sc_fast, sc_ref, "quad_mean_score val mismatch case={case}");
         }
 
         // Row-extremes convex hull == naive all-edge-pixels convex hull (exact bit-for-bit equality!)
+        let mut row_ext = vec![(u32::MAX, 0u32); h];
+        let mut ext_pts = Vec::new();
         for trial in 0..30 {
             let mut mask = vec![false; w * h];
             let mut pixels = Vec::new();
@@ -1254,7 +1263,6 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
                 }
             }
             let mut edge_pts = Vec::new();
-            let mut row_ext = vec![(u32::MAX, 0u32); h];
             for &i in &pixels {
                 let (x, y) = (i % w, i / w);
                 let edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h
@@ -1263,16 +1271,9 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
                     let (fx, fy) = (x as f32, y as f32);
                     edge_pts.extend([(fx, fy), (fx + 1.0, fy), (fx, fy + 1.0), (fx + 1.0, fy + 1.0)]);
                 }
-                row_ext[y].0 = row_ext[y].0.min(x as u32);
-                row_ext[y].1 = row_ext[y].1.max(x as u32);
             }
-            let mut ext_pts = Vec::new();
-            for (y, &(lo, hi)) in row_ext.iter().enumerate() {
-                if lo <= hi {
-                    let (x0, x1, fy) = (lo as f32, (hi + 1) as f32, y as f32);
-                    ext_pts.extend([(x0, fy), (x1, fy), (x0, fy + 1.0), (x1, fy + 1.0)]);
-                }
-            }
+            region_from_pixels_fast(pixels, w, &mut row_ext, &mut ext_pts).unwrap();
+            assert!(row_ext.iter().all(|&row| row == (u32::MAX, 0)));
             let hull_edge = convex_hull(&mut edge_pts);
             let hull_ext = convex_hull(&mut ext_pts);
             assert_eq!(hull_ext, hull_edge, "row-extremes hull mismatch trial={trial}");
@@ -1336,10 +1337,6 @@ fn checkasm_stem_xtile_crop_postprocess_and_simd_img() {
                     assert_eq!(&got_or[GUARD..GUARD + hw], &ref_or[..]);
                 }
             }
-
-            let s_got = sum_f32_slice(&ref_diff);
-            let s_ref = sum_f32_slice_scalar(&ref_diff);
-            assert!((s_got - s_ref).abs() <= 1e-3 + 1e-5 * s_ref.abs(), "sum_f32_slice hw={hw}: {s_got} vs {s_ref}");
         }
 
         // sample_gray_row_interior bit-exactness with canaries
@@ -1459,7 +1456,7 @@ fn checkasm_stem_ffn_dual_ct_canaries() {
         }
 
         let mut out_par = CanaryF32::new(m * c_out, 2);
-        let mut gap_par = CanaryF32::new_filled(&vec![0.0; c_out], 1);
+        let mut gap_par = CanaryF32::new_zeroed(c_out, 1);
         dw3x3_ffn_fused_par(
             &pool,
             &inp,
@@ -1544,7 +1541,6 @@ fn checkasm_stem_ffn_dual_ct_canaries() {
             DenseConv {
                 w: PackedB::from_conv_oihw(&w, oc, ic, kh, kw, PanelWidth::auto_kn(ic * kh * kw, oc)),
                 bias: Some(AlignedBuf::from_slice(&b)),
-                oc,
             }
         };
         let stem = StemV6 {
