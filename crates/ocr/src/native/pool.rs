@@ -8,7 +8,7 @@ use std::alloc::{self, Layout};
 use std::ptr::NonNull;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,13 +41,12 @@ impl AlignedBuf {
 
     pub fn zeroed(len: usize) -> Self {
         let mut b = Self::new();
-        b.resize_zeroed(len);
+        b.ensure_len(len);
         b
     }
 
     pub fn from_slice(src: &[f32]) -> Self {
-        let mut b = Self::new();
-        b.ensure_len(src.len());
+        let mut b = Self::zeroed(src.len());
         b.as_mut_slice().copy_from_slice(src);
         b
     }
@@ -55,18 +54,14 @@ impl AlignedBuf {
     fn layout_for(cap: usize) -> Layout {
         // Round allocation size to a multiple of 64 bytes so tail loads/prefetches stay in-page.
         let bytes = cap.checked_mul(4).expect("AlignedBuf size overflow");
-        let padded = (bytes + 63) & !63;
-        Layout::from_size_align(padded.max(64), 64).expect("AlignedBuf layout")
+        Layout::from_size_align(bytes.max(64), 64).expect("AlignedBuf layout").pad_to_align()
     }
 
     fn grow_to(&mut self, new_cap: usize) {
-        if new_cap <= self.cap {
-            return;
-        }
         // Exact capacity (rounded to 16 floats = 64B cache line) avoids 2x power-of-two RSS bloat
         // on large 30-60 MB detector tensors while still amortizing reuse across pages.
-        let alloc_cap = new_cap.div_ceil(16) * 16;
-        let new_layout = Self::layout_for(alloc_cap);
+        let new_layout = Self::layout_for(new_cap);
+        let alloc_cap = new_layout.size() / size_of::<f32>();
         let raw = unsafe { alloc::alloc_zeroed(new_layout) as *mut f32 };
         let new_ptr = NonNull::new(raw).unwrap_or_else(|| alloc::handle_alloc_error(new_layout));
         if self.cap > 0 {
@@ -91,39 +86,10 @@ impl AlignedBuf {
         self.len = len;
     }
 
-    /// Resize to `len` and zero every element in `0..len`.
-    pub fn resize_zeroed(&mut self, len: usize) {
-        if len > self.cap {
-            // Reallocate fresh zeroed memory without copying old stale contents.
-            if self.cap > 0 {
-                let old_layout = Self::layout_for(self.cap);
-                unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, old_layout) };
-                self.ptr = NonNull::dangling();
-                self.cap = 0;
-                self.len = 0;
-            }
-            let alloc_cap = len.max(16);
-            let new_layout = Self::layout_for(alloc_cap);
-            let raw = unsafe { alloc::alloc_zeroed(new_layout) as *mut f32 };
-            self.ptr = NonNull::new(raw).unwrap_or_else(|| alloc::handle_alloc_error(new_layout));
-            self.cap = alloc_cap;
-            self.len = len;
-        } else {
-            self.len = len;
-            if len > 0 {
-                unsafe { std::ptr::write_bytes(self.ptr.as_ptr(), 0, len) };
-            }
-        }
-    }
-
     /// Release memory if capacity exceeds `max_floats` (trims outlier-page RSS spikes).
     pub fn shrink_if_gt(&mut self, max_floats: usize) {
         if self.cap > max_floats {
-            let layout = Self::layout_for(self.cap);
-            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout) };
-            self.ptr = NonNull::dangling();
-            self.cap = 0;
-            self.len = 0;
+            *self = Self::new();
         }
     }
 
@@ -213,34 +179,48 @@ fn linux_physical_cores() -> Option<usize> {
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static IN_POOL: Cell<bool> = const { Cell::new(false) };
+    static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) };
+    static PREVIOUS: Cell<Option<Binding>> = const { Cell::new(None) };
 }
 
-/// Weak handle to the most recently active `PaddleEngine` pool so post-processing (`finish_lines`)
-/// reuses the engine's exact physical-core pool (respecting its thread cap, zero extra threads,
-/// and releasing cleanly when the engine drops).
+// Reuse a pool for preprocessing only if this caller last ran the very same engine.
+// An unrelated OCR job can have a different thread cap, even on the same thread.
 #[cfg(not(target_arch = "wasm32"))]
-static ACTIVE_POOL_ADDR: AtomicUsize = AtomicUsize::new(0);
+struct Binding {
+    engine: Weak<dyn crate::Engine>,
+    pool: Weak<EnginePool>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-static ACTIVE_POOL: Mutex<Option<Weak<EnginePool>>> = Mutex::new(None);
+pub(crate) struct Scope(Option<Binding>);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enter(engine: &Arc<dyn crate::Engine>) -> Scope {
+    let engine = Arc::downgrade(engine);
+    let binding = PREVIOUS.take().filter(|b| b.engine.ptr_eq(&engine))
+        .unwrap_or(Binding { engine, pool: Weak::new() });
+    Scope(CURRENT.replace(Some(binding)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Scope {
+    fn drop(&mut self) {
+        PREVIOUS.set(CURRENT.replace(self.0.take()));
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn register_active_pool(pool: &Arc<EnginePool>) {
-    let addr = Arc::as_ptr(pool) as usize;
-    if ACTIVE_POOL_ADDR.load(Ordering::Relaxed) == addr {
-        return;
-    }
-    let mut guard = ACTIVE_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(Arc::downgrade(pool));
-    ACTIVE_POOL_ADDR.store(addr, Ordering::Relaxed);
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(binding) = current {
+            binding.pool = Arc::downgrade(pool);
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn active_pool() -> Option<Arc<EnginePool>> {
-    if ACTIVE_POOL_ADDR.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    let guard = ACTIVE_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(Weak::upgrade)
+    CURRENT.with_borrow(|current| current.as_ref()?.pool.upgrade())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,6 +230,7 @@ struct Job {
     next_task: AtomicUsize,
     num_tasks: usize,
     active_workers: AtomicUsize,
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,13 +239,12 @@ struct SharedPool {
     parked: AtomicUsize,
     job: AtomicPtr<Job>,
     shutdown: AtomicBool,
-    wake_lock: Mutex<usize>,
+    wake_lock: Mutex<()>,
     wake_cv: Condvar,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct EnginePool {
-    num_threads: usize,
     shared: Arc<SharedPool>,
     dispatch_lock: Mutex<()>,
     workers: Vec<JoinHandle<()>>,
@@ -273,32 +253,42 @@ pub(crate) struct EnginePool {
 #[cfg(not(target_arch = "wasm32"))]
 impl EnginePool {
     pub fn new(threads: usize) -> Self {
-        let num_threads = threads.max(1);
         let shared = Arc::new(SharedPool {
             epoch: AtomicUsize::new(0),
             parked: AtomicUsize::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
             shutdown: AtomicBool::new(false),
-            wake_lock: Mutex::new(0),
+            wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(num_threads - 1);
-        for tid in 1..num_threads {
+        let mut workers = Vec::new();
+        for tid in 1..threads.min(64) {
             let s = shared.clone();
-            workers.push(std::thread::spawn(move || worker_loop(tid, &s)));
+            let Ok(worker) = std::thread::Builder::new().spawn(move || worker_loop(tid, &s)) else {
+                break;
+            };
+            workers.push(worker);
         }
-        EnginePool { num_threads, shared, dispatch_lock: Mutex::new(()), workers }
+        EnginePool { shared, dispatch_lock: Mutex::new(()), workers }
     }
 
     #[inline]
     pub fn num_threads(&self) -> usize {
-        self.num_threads
+        self.workers.len() + 1
     }
 
-    fn dispatch_locked<F>(&self, num_tasks: usize, f: F)
+    fn dispatch_locked<F>(&self, guard: std::sync::MutexGuard<'_, ()>, num_tasks: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
     {
+        // Each participant makes one final claim past the end, including on cancellation.
+        if num_tasks > usize::MAX - self.num_threads() {
+            drop(guard);
+            for i in 0..num_tasks {
+                f(0, i);
+            }
+            return;
+        }
         let prev = IN_POOL.with(|c| c.replace(true));
 
         fn trampoline<F: Fn(usize, usize) + Sync>(data: *const (), tid: usize, task: usize) {
@@ -306,21 +296,21 @@ impl EnginePool {
             f(tid, task);
         }
 
-        let worker_count = self.num_threads - 1;
-        let mut job = Job {
+        let worker_count = self.workers.len();
+        let job = Job {
             func: trampoline::<F>,
             data: (&f as *const F) as *const (),
             next_task: AtomicUsize::new(0),
             num_tasks,
             active_workers: AtomicUsize::new(worker_count),
+            panic: Mutex::new(None),
         };
 
-        self.shared.job.store(&mut job as *mut Job, Ordering::Release);
-        let new_epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.job.store(std::ptr::from_ref(&job).cast_mut(), Ordering::Release);
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
         // Lock-free Dekker fast path: skip mutex/futex completely when all workers are spinning!
         if self.shared.parked.load(Ordering::SeqCst) > 0 {
-            let mut lock = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *lock = new_epoch;
+            let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
 
@@ -333,6 +323,10 @@ impl EnginePool {
         }
         self.shared.job.store(std::ptr::null_mut(), Ordering::Release);
         IN_POOL.with(|c| c.set(prev));
+        drop(guard);
+        if let Some(payload) = job.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Execute `f(tid, task_idx)` for `task_idx in 0..num_tasks` across the pool.
@@ -344,14 +338,14 @@ impl EnginePool {
         if num_tasks == 0 {
             return;
         }
-        if self.num_threads == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
+        if self.num_threads() == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
             for i in 0..num_tasks {
                 f(0, i);
             }
             return;
         }
-        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.dispatch_locked(num_tasks, f);
+        let guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.dispatch_locked(guard, num_tasks, f);
     }
 
     /// Non-blocking parallel dispatch for lightweight pre/post work (`to_gray`, `marks`, `refine`):
@@ -364,14 +358,14 @@ impl EnginePool {
         if num_tasks == 0 {
             return;
         }
-        if self.num_threads == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
+        if self.num_threads() == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
             for i in 0..num_tasks {
                 f(0, i);
             }
             return;
         }
         match self.dispatch_lock.try_lock() {
-            Ok(_guard) => self.dispatch_locked(num_tasks, f),
+            Ok(guard) => self.dispatch_locked(guard, num_tasks, f),
             Err(_) => {
                 for i in 0..num_tasks {
                     f(0, i);
@@ -383,12 +377,22 @@ impl EnginePool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_tasks(tid: usize, job: &Job) {
-    loop {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let task = job.next_task.fetch_add(1, Ordering::Relaxed);
         if task >= job.num_tasks {
             break;
         }
         (job.func)(job.data, tid, task);
+    }));
+    if let Err(payload) = result {
+        job.next_task.store(job.num_tasks, Ordering::Relaxed);
+        let mut first = job.panic.lock().unwrap_or_else(|e| e.into_inner());
+        if first.is_none() {
+            *first = Some(payload);
+        } else {
+            // A second payload's destructor could panic before this participant joins.
+            std::mem::forget(payload);
+        }
     }
 }
 
@@ -439,12 +443,6 @@ fn worker_loop(tid: usize, shared: &SharedPool) {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for EnginePool {
     fn drop(&mut self) {
-        let _ = ACTIVE_POOL_ADDR.compare_exchange(
-            self as *const _ as usize,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
         self.shared.shutdown.store(true, Ordering::SeqCst);
         {
             let _g = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());

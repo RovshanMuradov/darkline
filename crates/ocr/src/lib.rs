@@ -291,7 +291,7 @@ impl Ocr {
     }
 
     pub fn recognize_cancellable(&self, req: &OcrRequest<'_>, cancel: &CancelToken) -> Result<TextLayer, OcrError> {
-        let engine = self.pick(&req.options)?.clone();
+        let mut engine = self.pick(&req.options)?.clone();
         let image = req.image;
         let opts = &req.options;
         let region = match opts.region {
@@ -308,18 +308,23 @@ impl Ocr {
             None => PixelRect { x: 0, y: 0, width: image.width(), height: image.height() },
         };
         let sub = image.crop(region);
-        let mut engine = engine;
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        let _scope = native::pool::enter(&engine);
         // One grayscale copy serves the blank check and box refinement.
         let gray = sub.to_gray();
         let blank = opts.skip_blank && gray.is_blank(px_per_mm(req.transform));
         let mut raw = if blank { Vec::new() } else { engine.recognize(sub, opts, cancel)? };
         cancel.check()?;
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        let _fallback_scope;
         // Vision cannot read vertical CJK and returns nothing for it. When the
         // caller says the page is Chinese, Japanese or Korean, try the next
         // engine that supports the request.
         if raw.is_empty() && !blank && opts.engine.is_none() && wants_cjk(&opts.languages)
             && let Some(next) = self.engines.iter().find(|e| !Arc::ptr_eq(e, &engine) && e.supports(&opts.languages)) {
                 engine = next.clone();
+                #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+                { _fallback_scope = native::pool::enter(&engine); }
                 raw = engine.recognize(sub, opts, cancel)?;
                 cancel.check()?;
             }
