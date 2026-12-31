@@ -1087,7 +1087,6 @@ fn split_region(r: Region, w: usize, row_ext: &mut [(u32, u32)], pts: &mut Vec<(
 }
 
 /// Exact scalar oracle for mean probability inside a convex quad `q0`.
-#[cfg(test)]
 pub(crate) fn quad_mean_score_scalar(prob: &[f32], w: usize, h: usize, q0: &Quad) -> (f32, u32) {
     let b = q0.bounds();
     let (x0, y0) = (b.x.max(0.0) as usize, b.y.max(0.0) as usize);
@@ -1129,19 +1128,7 @@ pub(crate) fn quad_mean_score(prob: &[f32], w: usize, h: usize, q0: &Quad) -> (f
         }
     }
     if wind.abs() < 1e-9 {
-        // Degenerate zero-area quad: fall back to exact pixel check.
-        let (mut sum, mut n) = (0f32, 0u32);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let row_off = y * w;
-            for x in x0..x1 {
-                if q0.contains(Point::new(x as f32 + 0.5, py)) {
-                    sum += prob[row_off + x];
-                    n += 1;
-                }
-            }
-        }
-        return (if n > 0 { sum / n as f32 } else { 0.0 }, n);
+        return quad_mean_score_scalar(prob, w, h, q0);
     }
     let sign = if wind > 0.0 { 1.0f64 } else { -1.0f64 };
     let mut edges = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 4];
@@ -1218,84 +1205,6 @@ pub(crate) fn quad_mean_score(prob: &[f32], w: usize, h: usize, q0: &Quad) -> (f
     (if n > 0 { sum / n as f32 } else { 0.0 }, n)
 }
 
-/// Fill `active[i] = 0xFF` where `prob[i] > thresh` else `0x00` (AVX2 + scalar oracle).
-pub(crate) fn threshold_mask_u8(prob: &[f32], thresh: f32, active: &mut [u8]) {
-    assert_eq!(prob.len(), active.len());
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        unsafe { threshold_mask_u8_avx2(prob, thresh, active) };
-        return;
-    }
-    threshold_mask_u8_scalar(prob, thresh, active);
-}
-
-pub(crate) fn threshold_mask_u8_scalar(prob: &[f32], thresh: f32, active: &mut [u8]) {
-    for (d, &p) in active.iter_mut().zip(prob.iter()) {
-        *d = if p > thresh { 0xFF } else { 0 };
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn threshold_mask_u8_avx2(prob: &[f32], thresh: f32, active: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let n = prob.len();
-    let pp = prob.as_ptr();
-    let ap = active.as_mut_ptr();
-    let vt = _mm256_set1_ps(thresh);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let c0 = _mm256_castps_si256(_mm256_cmp_ps(unsafe { _mm256_loadu_ps(pp.add(i)) }, vt, _CMP_GT_OQ));
-        let c1 = _mm256_castps_si256(_mm256_cmp_ps(unsafe { _mm256_loadu_ps(pp.add(i + 8)) }, vt, _CMP_GT_OQ));
-        let p0 = _mm_packs_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256(c0, 1));
-        let p1 = _mm_packs_epi32(_mm256_castsi256_si128(c1), _mm256_extracti128_si256(c1, 1));
-        let b16 = _mm_packs_epi16(p0, p1);
-        unsafe { _mm_storeu_si128(ap.add(i) as *mut __m128i, b16) };
-        i += 16;
-    }
-    while i < n {
-        unsafe { *ap.add(i) = if *pp.add(i) > thresh { 0xFF } else { 0 } };
-        i += 1;
-    }
-}
-
-/// Find next index `>= start` where `active[i] != 0` (values are `0x00` or `0xFF`), 32 bytes/step AVX2.
-#[inline]
-pub(crate) fn next_active_u8(active: &[u8], start: usize) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        return unsafe { next_active_u8_avx2(active, start) };
-    }
-    next_active_u8_scalar(active, start)
-}
-
-pub(crate) fn next_active_u8_scalar(active: &[u8], mut i: usize) -> Option<usize> {
-    let n = active.len();
-    while i < n {
-        if active[i] != 0 {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn next_active_u8_avx2(active: &[u8], mut i: usize) -> Option<usize> {
-    use std::arch::x86_64::*;
-    let n = active.len();
-    let ap = active.as_ptr();
-    while i + 32 <= n {
-        let m = _mm256_movemask_epi8(unsafe { _mm256_loadu_si256(ap.add(i) as *const __m256i) }) as u32;
-        if m != 0 {
-            return Some(i + m.trailing_zeros() as usize);
-        }
-        i += 32;
-    }
-    next_active_u8_scalar(active, i)
-}
-
 pub(crate) fn db_postprocess(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip: f32) -> Vec<(Strip, f32)> {
     let mut active = Vec::new();
     let mut row_ext = Vec::new();
@@ -1328,12 +1237,11 @@ fn db_postprocess_with_buf(
         p.par_for(n_chunks, |_tid, ci| {
             let start = ci * chunk;
             let len = (n - start).min(chunk);
-            let ps = &prob[start..start + len];
             let as_ = unsafe { std::slice::from_raw_parts_mut((act_addr as *mut u8).add(start), len) };
-            threshold_mask_u8(ps, thresh, as_);
+            crate::simd_img::gt_mask_f32::<false, false>(&prob[start..start + len], thresh, as_);
         });
     } else {
-        threshold_mask_u8(prob, thresh, active);
+        crate::simd_img::gt_mask_f32::<false, false>(prob, thresh, active);
     }
     if row_ext.len() < h {
         row_ext.resize(h, (u32::MAX, 0u32));
@@ -1344,7 +1252,11 @@ fn db_postprocess_with_buf(
     let mut pts: Vec<(f32, f32)> = Vec::new();
     let mut cursor = 0usize;
     let act_ptr = active.as_mut_ptr();
-    while let Some(start) = next_active_u8(active, cursor) {
+    loop {
+        let start = crate::simd_img::find_next_nonzero_u8(active, cursor);
+        if start >= n {
+            break;
+        }
         cursor = start + 1;
         unsafe { *act_ptr.add(start) = 0 };
         let sx = (start % w) as u32;
@@ -1534,11 +1446,15 @@ fn read_lines_native(
 
 /// Recognise each detected line.
 pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+    if boxes.is_empty() {
+        return Ok(Vec::new());
+    }
     if let Backend::Native(native, _) = &rec.backend && run.is_none() {
         let pool = crate::native::EnginePool::new(crate::native::physical_cores());
         let mut arena = crate::native::RecArena::default();
         return read_lines_native(rec, native, img, boxes, batch, &pool, &mut arena, cancel);
     }
+    let model = rec.backend.rten()?;
     use rayon::prelude::*;
     let (widths, order) = line_widths(boxes);
     let chunks = batch_by_width(&order, &widths, batch);
@@ -1546,7 +1462,7 @@ pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], b
     // overlapping them keeps all cores busy.
     let decoded: Vec<Vec<(usize, Option<RawLine>)>> = chunks
         .par_iter()
-        .map(|chunk| read_chunk(rec, img, boxes, &widths, chunk, run.clone(), cancel))
+        .map(|chunk| read_chunk(rec, model, img, boxes, &widths, chunk, run.clone(), cancel))
         .collect::<Result<_, _>>()?;
     let mut results: Vec<Option<RawLine>> = (0..boxes.len()).map(|_| None).collect();
     for (i, l) in decoded.into_iter().flatten() {
@@ -1555,8 +1471,8 @@ pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], b
     Ok(results.into_iter().flatten().collect())
 }
 
-fn read_chunk(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], widths: &[usize], chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
-    let model = rec.backend.rten()?;
+#[allow(clippy::too_many_arguments)]
+fn read_chunk(rec: &Recognizer, model: &Model, img: ImageRef<'_>, boxes: &[(Strip, f32)], widths: &[usize], chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
     use rayon::prelude::*;
     let mut results = Vec::with_capacity(chunk.len());
     {

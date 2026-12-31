@@ -1,23 +1,23 @@
-//! Hand-tuned AVX2+FMA zero-branch specialized inline `asm!` GEMM microkernels (`6x16`, `4x24`,
-//! `2x24`), single-call fused `6x16` Bias+GELU inline ASM, `aarch64` NEON (`4x16` & `4x12`) and
-//! `wasm32` SIMD128 (`4x8`) parity kernels, weight prepacker, page-wide zero-logit `MC=96` CTC,
-//! and portable scalar oracle.
+//! Hand-tuned AVX2+FMA zero-branch specialized inline `asm!` GEMM microkernels (`6x16`, `4x24`),
+//! single-call fused `6x16` Bias+GELU inline ASM, `aarch64` NEON (`4x16` & `4x12`) and `wasm32`
+//! SIMD128 (`4x8`) parity kernels, weight prepacker, page-wide zero-logit `MC=96` CTC, and
+//! portable scalar oracle.
 
 use crate::native::math::{
-    gelu_scalar, hardswish_scalar, sigmoid_scalar, silu_scalar, sum_exp_shifted,
+    gelu_scalar, hardswish_scalar, sigmoid_scalar, silu_scalar, sum_exp_shifted_scalar,
 };
 use crate::native::pool::{AlignedBuf, EnginePool, ThreadScratch};
 
 #[cfg(target_arch = "x86_64")]
 use crate::native::math::{
-    asm_gelu_4x8, avx2_bias_gelu_2x16_store_asm, exp_avx2, avx2_gelu_32_inplace_asm, avx2_gelu_ps,
-    avx2_hardswish_ps, avx2_sigmoid_ps, avx2_silu_ps, hsum256_ps, GeluConsts, GELU_CONSTS,
+    asm_gelu_4x8, asm_gelu_horner_step, avx2_gelu_ps, avx2_hardswish_ps,
+    avx2_sigmoid_ps, avx2_silu_ps, exp_avx2, hsum256_ps, GeluConsts, GELU_CONSTS,
 };
 
 /// Blocking parameters tuned for Zen 3 (32 KB L1d, 512 KB L2, 32 MB L3).
 /// `MC = 96` is divisible by both `MR=6` and `MR=4`.
-/// `KC_N16 = 384` (`384 * 16 * 4 = 24 KB`) and `KC_N24 = 256` (`256 * 24 * 4 = 24 KB`) keep one
-/// B-panel plus the `48`-row accumulator strip (`<= 4.5 KB`) 100% resident in 32 KB Zen 3 L1d!
+/// `KC_N16 = 384` (`24 KB`) and `KC_N24 = 256` (`24 KB`) keep one B-panel plus the `48`-row
+/// accumulator strip (`<= 4.5 KB`) 100% resident in 32 KB Zen 3 L1d.
 pub(crate) const MC: usize = 96;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const KC_N16: usize = 384;
@@ -40,20 +40,15 @@ impl PanelWidth {
     }
 
     /// Choose `N24` (`4x24`: 1.71 FMAs/load, -33% A traffic) for widths that divide 24 evenly
-    /// without dividing 16 (e.g. `24, 120, 360`), and `N16` (`6x16`: single-call fused Bias+GELU
-    /// ASM + L1d-pinned `KC_N16 = 384`) for widths divisible by 16 (`16, 48, 96, 192, 384, 768`).
+    /// without dividing 16 (`24, 120, 360`), and `N16` (`6x16`: single-call fused Bias+GELU ASM
+    /// + L1d-pinned `KC_N16 = 384`) for widths divisible by 16 (`16, 48, 96, 192, 384, 768`).
     #[inline]
     pub fn auto(n: usize) -> Self {
-        if n.is_multiple_of(24) && !n.is_multiple_of(16) {
-            PanelWidth::N24
-        } else {
-            PanelWidth::N16
-        }
+        if n.is_multiple_of(24) && !n.is_multiple_of(16) { PanelWidth::N24 } else { PanelWidth::N16 }
     }
 
-    /// Hybrid `(K, N)` selector for non-GELU layers: picks `N24` (`4x24`, 1.71 FMAs/load) when
-    /// `n` divides 24 and the B-panel fits Zen 3 L1d (`k <= 256` -> `<= 24 KB`), and `N16` (`6x16`,
-    /// 24 KB L1d at `k = 384`) when `k > 256` and `n` divides 16.
+    /// Hybrid `(K, N)` selector for non-GELU layers: picks `N24` when `n` divides 24 and the
+    /// B-panel fits Zen 3 L1d (`k <= 256`), and `N16` when `k > 256` and `n` divides 16.
     #[inline]
     pub fn auto_kn(k: usize, n: usize) -> Self {
         if k > 256 && n >= 16 && n.is_multiple_of(16) {
@@ -75,26 +70,20 @@ pub(crate) struct PackedB {
 }
 
 impl PackedB {
-    /// Pack ONNX `Conv` weights of shape `[O, I, KH, KW]` into `[N/NR, KH*KW*I, NR]`
-    /// with K ordered as `((ky * kw + kx) * ic + c)` so each kernel row `ky` is a
-    /// contiguous `kw * ic` slice matching unpacked NHWC input rows.
+    /// Pack ONNX `Conv` weights `[O, I, KH, KW]` into `[N/NR, KH*KW*I, NR]`
+    /// with K ordered as `((ky * kw + kx) * ic + c)` so each kernel row `ky` matches NHWC input.
     pub fn from_conv_oihw(w: &[f32], oc: usize, ic: usize, kh: usize, kw: usize, panel: PanelWidth) -> Self {
         let nr = panel.nr();
         let k = kh * kw * ic;
-        let n_panels = oc.div_ceil(nr);
-        let mut data = AlignedBuf::zeroed(n_panels * k * nr);
+        let mut data = AlignedBuf::zeroed(oc.div_ceil(nr) * k * nr);
         let dst = data.as_mut_slice();
         for o in 0..oc {
-            let pb = o / nr;
-            let lane = o % nr;
-            let base = pb * k * nr + lane;
+            let base = (o / nr) * k * nr + (o % nr);
             for ky in 0..kh {
                 for kx in 0..kw {
                     let k_xy = (ky * kw + kx) * ic;
                     for c in 0..ic {
-                        let kk = k_xy + c;
-                        let src_idx = ((o * ic + c) * kh + ky) * kw + kx;
-                        dst[base + kk * nr] = w[src_idx];
+                        dst[base + (k_xy + c) * nr] = w[((o * ic + c) * kh + ky) * kw + kx];
                     }
                 }
             }
@@ -102,7 +91,7 @@ impl PackedB {
         PackedB { data, k, n: oc, panel }
     }
 
-    /// Pack ONNX `MatMul` weights of shape `[K, N]` (row-major) into `[N/NR, K, NR]`.
+    /// Pack ONNX `MatMul` weights `[K, N]` (row-major) into `[N/NR, K, NR]`.
     pub fn from_matmul_kn(w: &[f32], k: usize, n: usize, panel: PanelWidth) -> Self {
         let nr = panel.nr();
         let n_panels = n.div_ceil(nr);
@@ -122,8 +111,7 @@ impl PackedB {
 
     #[inline]
     pub fn panel_ptr(&self, pb: usize, k_offset: usize) -> *const f32 {
-        let nr = self.panel.nr();
-        unsafe { self.data.as_ptr().add((pb * self.k + k_offset) * nr) }
+        unsafe { self.data.as_ptr().add((pb * self.k + k_offset) * self.panel.nr()) }
     }
 
     pub fn empty() -> Self {
@@ -135,91 +123,29 @@ impl PackedB {
     pub fn scale_cols_into(&self, scale: &[f32], dst: &mut PackedB) {
         debug_assert!(scale.len() >= self.n);
         let nr = self.panel.nr();
-        let n_panels = self.n.div_ceil(nr);
-        let total = n_panels * self.k * nr;
-        dst.data.ensure_len(total);
+        dst.data.ensure_len(self.n.div_ceil(nr) * self.k * nr);
         dst.k = self.k;
         dst.n = self.n;
         dst.panel = self.panel;
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            unsafe {
-                scale_packed_b_avx2(self.data.as_ptr(), dst.data.as_mut_ptr(), self.k, self.n, nr, scale);
+        let src = self.data.as_slice();
+        let out = dst.data.as_mut_slice();
+        for (pb, panel) in scale[..self.n].chunks(nr).enumerate() {
+            let mut padded = [0.0f32; 24];
+            padded[..panel.len()].copy_from_slice(panel);
+            let base = pb * self.k * nr;
+            for kk in 0..self.k {
+                let off = base + kk * nr;
+                for l in 0..nr {
+                    out[off + l] = src[off + l] * padded[l];
+                }
             }
-            return;
         }
-        scale_packed_b_scalar(self.data.as_slice(), dst.data.as_mut_slice(), self.k, self.n, nr, scale);
     }
 }
 
 impl Default for PackedB {
     fn default() -> Self {
         Self::empty()
-    }
-}
-
-fn scale_packed_b_scalar(src: &[f32], dst: &mut [f32], k: usize, n: usize, nr: usize, scale: &[f32]) {
-    for (pb, panel) in scale[..n].chunks(nr).enumerate() {
-        let mut padded;
-        let factors = if panel.len() == nr {
-            panel
-        } else {
-            padded = [0.0; 24];
-            padded[..panel.len()].copy_from_slice(panel);
-            &padded[..nr]
-        };
-        let base = pb * k * nr;
-        for kk in 0..k {
-            let off = base + kk * nr;
-            for l in 0..nr {
-                dst[off + l] = src[off + l] * factors[l];
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn scale_packed_b_avx2(
-    src: *const f32,
-    dst: *mut f32,
-    k: usize,
-    n: usize,
-    nr: usize,
-    scale: &[f32],
-) {
-    use std::arch::x86_64::*;
-    for (pb, panel) in scale[..n].chunks(nr).enumerate() {
-        let mut padded;
-        let factors = if panel.len() == nr {
-            panel
-        } else {
-            padded = [0.0; 24];
-            padded[..panel.len()].copy_from_slice(panel);
-            &padded[..nr]
-        };
-        let s0 = unsafe { _mm256_loadu_ps(factors.as_ptr()) };
-        let s1 = unsafe { _mm256_loadu_ps(factors.as_ptr().add(8)) };
-        let base = pb * k * nr;
-        if nr == 16 {
-            for kk in 0..k {
-                let off = base + kk * 16;
-                unsafe {
-                    _mm256_store_ps(dst.add(off), _mm256_mul_ps(_mm256_load_ps(src.add(off)), s0));
-                    _mm256_store_ps(dst.add(off + 8), _mm256_mul_ps(_mm256_load_ps(src.add(off + 8)), s1));
-                }
-            }
-        } else {
-            let s2 = unsafe { _mm256_loadu_ps(factors.as_ptr().add(16)) };
-            for kk in 0..k {
-                let off = base + kk * 24;
-                unsafe {
-                    _mm256_store_ps(dst.add(off), _mm256_mul_ps(_mm256_load_ps(src.add(off)), s0));
-                    _mm256_store_ps(dst.add(off + 8), _mm256_mul_ps(_mm256_load_ps(src.add(off + 8)), s1));
-                    _mm256_store_ps(dst.add(off + 16), _mm256_mul_ps(_mm256_load_ps(src.add(off + 16)), s2));
-                }
-            }
-        }
     }
 }
 
@@ -245,9 +171,7 @@ pub(crate) fn apply_act_scalar(x: f32, act: Activation) -> f32 {
     }
 }
 
-/// Fused output epilogue applied directly to tile accumulators before writing to `out`.
-///
-/// Order of operations:
+/// Fused output epilogue applied directly to tile accumulators before writing to `out`:
 /// `v = acc + bias[n]` -> `v *= se_scale[n]` -> `v += residual[r, n]` -> `v = act(v)`
 /// -> `gap_acc[n] += v` -> `out[r * ldc + n] = v`.
 #[derive(Clone, Copy)]
@@ -270,11 +194,11 @@ impl<'a> Epilogue<'a> {
     #[inline]
     pub fn offset_rows(&self, row_offset: usize) -> Self {
         let residual = self.residual.map(|(p, ldr)| (unsafe { p.add(row_offset * ldr) }, ldr));
-        Epilogue { bias: self.bias, se_scale: self.se_scale, residual, act: self.act, gap_acc: self.gap_acc }
+        Epilogue { residual, ..*self }
     }
 }
 
-/// 32-byte aligned stack tile for microkernel accumulation (`6 * 16 = 96` and `4 * 24 = 96` floats).
+/// 32-byte aligned stack tile for microkernel accumulation (`6*16 = 4*24 = 96` floats).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[repr(C, align(32))]
 pub(crate) struct AccTile {
@@ -285,16 +209,12 @@ pub(crate) struct AccTile {
 /// `[0..96]` = 6×16 bias-added `x` (384 B), `[96..128]` = 32-float clamped `|x|` (128 B).
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
-struct Gelu6x16Scratch {
-    _data: [f32; 128],
-}
+struct Gelu6x16Scratch([f32; 128]);
 
-/// 32-byte aligned L1d-resident strip accumulator for `kk`-outer blocking when `K > KC` (`48 * 24 = 4.5 KB`).
+/// 32-byte aligned L1d-resident strip accumulator for `kk`-outer blocking when `K > KC` (`48*24 = 4.5 KB`).
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
-struct AccStrip {
-    data: [f32; 48 * 24],
-}
+struct AccStrip([f32; 48 * 24]);
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -313,7 +233,6 @@ struct CtcMicroArgs {
     tile_out: *mut f32, // +16 (96 floats, 32B-aligned, written ONLY if hit != 0)
 }
 
-/// Zero-branch epilogue specialization tag resolved ONCE outside the `pb` and `r` loops!
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FastEpi {
@@ -358,7 +277,6 @@ pub(crate) fn has_avx2_fma() -> bool {
 }
 
 /// Execute `C[0..m, 0..N] = epilogue(A[0..m, 0..K] * B_packed[0..K, 0..N])` on the current thread.
-/// `a` has row stride `lda` (floats), `c` has row stride `ldc` (floats).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm_packed_tile(
     a: *const f32,
@@ -373,11 +291,9 @@ pub(crate) unsafe fn gemm_packed_tile(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx2_fma() {
-            unsafe { gemm_packed_tile_avx2(a, lda, b, c, ldc, m, epi) };
-            return;
-        }
+    if has_avx2_fma() {
+        unsafe { gemm_packed_tile_avx2(a, lda, b, c, ldc, m, epi) };
+        return;
     }
     #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -411,10 +327,7 @@ pub(crate) fn gemm_packed(
     let dst = c.as_mut_ptr();
     let epi = match output {
         Output::Write(bias, act) => Epilogue::bias_act(bias, act),
-        Output::Add(bias) => Epilogue {
-            residual: Some((dst, b.n)),
-            ..Epilogue::bias_act(Some(bias), Activation::None)
-        },
+        Output::Add(bias) => Epilogue { residual: Some((dst, b.n)), ..Epilogue::bias_act(Some(bias), Activation::None) },
     };
     assert!(epi.bias.is_none_or(|bias| bias.len() == b.n));
     let Some(pool) = pool else {
@@ -475,38 +388,13 @@ pub(crate) unsafe fn gemm_packed_tile_scalar(
     m: usize,
     epi: Epilogue<'_>,
 ) {
-    let nr = b.panel.nr();
-    let n_panels = b.n.div_ceil(nr);
-    for r in 0..m {
-        let a_row = unsafe { a.add(r * lda) };
-        let c_row = unsafe { c.add(r * ldc) };
-        let res_row = epi.residual.map(|(p, ldr)| unsafe { p.add(r * ldr) });
-        for pb in 0..n_panels {
-            let n0 = pb * nr;
-            let n_len = (b.n - n0).min(nr);
-            let mut acc = [0.0f32; 24];
-            let b_base = b.panel_ptr(pb, 0);
-            for kk in 0..b.k {
-                let av = unsafe { *a_row.add(kk) };
-                let bp = unsafe { b_base.add(kk * nr) };
-                for (l, acc_l) in acc.iter_mut().enumerate().take(n_len) {
-                    *acc_l += av * unsafe { *bp.add(l) };
-                }
-            }
-            for (l, &acc_l) in acc.iter().enumerate().take(n_len) {
-                let col = n0 + l;
-                unsafe { store_scalar(acc_l, col, col, c_row, res_row, epi) };
-            }
-        }
-    }
+    unsafe { gemm_packed_multi_k_scalar(&[(a, 0, b.k)], lda, b, c, ldc, m, epi) };
 }
 
-/// Multi-slice K-accumulation helper for direct NHWC convolutions (`3x3` / `2x2`):
-/// accumulates `num_slices` contiguous `(a_ptr[s], k_offset[s], k_len[s])` slices into one
-/// `[m, N]` output strip with ZERO im2col and ONE fused epilogue at the end!
+/// Multi-slice K-accumulation for direct NHWC convolutions (`3x3` / `2x2`) with zero im2col.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm_packed_multi_k(
-    slices: &[(*const f32, usize, usize)], // (a_ptr, k_offset_in_b, k_len)
+    slices: &[(*const f32, usize, usize)],
     lda: usize,
     b: &PackedB,
     c: *mut f32,
@@ -518,11 +406,9 @@ pub(crate) unsafe fn gemm_packed_multi_k(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx2_fma() {
-            unsafe { gemm_packed_multi_k_avx2(slices, lda, b, c, ldc, m, epi) };
-            return;
-        }
+    if has_avx2_fma() {
+        unsafe { gemm_packed_multi_k_avx2(slices, lda, b, c, ldc, m, epi) };
+        return;
     }
     #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -574,730 +460,227 @@ pub(crate) unsafe fn gemm_packed_multi_k_scalar(
 // ---------- Hand-tuned AVX2+FMA Zero-Branch Inline ASM Microkernels ----------
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! asm_zero_ymm0_11 {
-    () => {
-        "vxorps ymm0, ymm0, ymm0\n\
-         vxorps ymm1, ymm1, ymm1\n\
-         vxorps ymm2, ymm2, ymm2\n\
-         vxorps ymm3, ymm3, ymm3\n\
-         vxorps ymm4, ymm4, ymm4\n\
-         vxorps ymm5, ymm5, ymm5\n\
-         vxorps ymm6, ymm6, ymm6\n\
-         vxorps ymm7, ymm7, ymm7\n\
-         vxorps ymm8, ymm8, ymm8\n\
-         vxorps ymm9, ymm9, ymm9\n\
-         vxorps ymm10, ymm10, ymm10\n\
-         vxorps ymm11, ymm11, ymm11\n"
+macro_rules! asm_ymm0_11 {
+    (zero) => {
+        "vxorps ymm0, ymm0, ymm0\nvxorps ymm1, ymm1, ymm1\nvxorps ymm2, ymm2, ymm2\n\
+         vxorps ymm3, ymm3, ymm3\nvxorps ymm4, ymm4, ymm4\nvxorps ymm5, ymm5, ymm5\n\
+         vxorps ymm6, ymm6, ymm6\nvxorps ymm7, ymm7, ymm7\nvxorps ymm8, ymm8, ymm8\n\
+         vxorps ymm9, ymm9, ymm9\nvxorps ymm10, ymm10, ymm10\nvxorps ymm11, ymm11, ymm11\n"
     };
-}
-
-#[cfg(target_arch = "x86_64")]
-macro_rules! asm_load_ymm0_11_from_a3 {
-    () => {
-        "vmovaps ymm0,  [{a3} + 0]\n\
-         vmovaps ymm1,  [{a3} + 32]\n\
-         vmovaps ymm2,  [{a3} + 64]\n\
-         vmovaps ymm3,  [{a3} + 96]\n\
-         vmovaps ymm4,  [{a3} + 128]\n\
-         vmovaps ymm5,  [{a3} + 160]\n\
-         vmovaps ymm6,  [{a3} + 192]\n\
-         vmovaps ymm7,  [{a3} + 224]\n\
-         vmovaps ymm8,  [{a3} + 256]\n\
-         vmovaps ymm9,  [{a3} + 288]\n\
-         vmovaps ymm10, [{a3} + 320]\n\
-         vmovaps ymm11, [{a3} + 352]\n"
+    (relu) => {
+        "vxorps ymm14, ymm14, ymm14\n\
+         vmaxps ymm0, ymm0, ymm14\nvmaxps ymm1, ymm1, ymm14\nvmaxps ymm2, ymm2, ymm14\n\
+         vmaxps ymm3, ymm3, ymm14\nvmaxps ymm4, ymm4, ymm14\nvmaxps ymm5, ymm5, ymm14\n\
+         vmaxps ymm6, ymm6, ymm14\nvmaxps ymm7, ymm7, ymm14\nvmaxps ymm8, ymm8, ymm14\n\
+         vmaxps ymm9, ymm9, ymm14\nvmaxps ymm10, ymm10, ymm14\nvmaxps ymm11, ymm11, ymm14\n"
     };
-}
-
-/// 4x K-unrolled `6x16` FMA body (uses labels 4, 5, 6, 7). Expects `lda2 = 2*lda`, `a3 = a0 + 3*lda`.
-#[cfg(target_arch = "x86_64")]
-macro_rules! asm_kloop_6x16 {
-    ($done_label:literal) => {
+    (load $r:literal) => {
         concat!(
-            "cmp {k}, 4\n\
-             jb 5f\n\
-             4:\n\
-             prefetcht0 [{b} + 512]\n\
-             vmovaps ymm12, [{b} + 0]\n\
-             vmovaps ymm13, [{b} + 32]\n\
-             vbroadcastss ymm14, dword ptr [{a0}]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda}]\n\
-             vfmadd231ps ymm0, ymm14, ymm12\n\
-             vfmadd231ps ymm1, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a0} + {lda2}]\n\
-             vfmadd231ps ymm2, ymm15, ymm12\n\
-             vfmadd231ps ymm3, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3}]\n\
-             vfmadd231ps ymm4, ymm14, ymm12\n\
-             vfmadd231ps ymm5, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a3} + {lda}]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + {lda2}]\n\
-             vfmadd231ps ymm8, ymm14, ymm12\n\
-             vfmadd231ps ymm9, ymm14, ymm13\n\
-             vfmadd231ps ymm10, ymm15, ymm12\n\
-             vfmadd231ps ymm11, ymm15, ymm13\n\
-             vmovaps ymm12, [{b} + 64]\n\
-             vmovaps ymm13, [{b} + 96]\n\
-             vbroadcastss ymm14, dword ptr [{a0} + 4]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 4]\n\
-             vfmadd231ps ymm0, ymm14, ymm12\n\
-             vfmadd231ps ymm1, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a0} + {lda2} + 4]\n\
-             vfmadd231ps ymm2, ymm15, ymm12\n\
-             vfmadd231ps ymm3, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 4]\n\
-             vfmadd231ps ymm4, ymm14, ymm12\n\
-             vfmadd231ps ymm5, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a3} + {lda} + 4]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + {lda2} + 4]\n\
-             vfmadd231ps ymm8, ymm14, ymm12\n\
-             vfmadd231ps ymm9, ymm14, ymm13\n\
-             vfmadd231ps ymm10, ymm15, ymm12\n\
-             vfmadd231ps ymm11, ymm15, ymm13\n\
-             vmovaps ymm12, [{b} + 128]\n\
-             vmovaps ymm13, [{b} + 160]\n\
-             vbroadcastss ymm14, dword ptr [{a0} + 8]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 8]\n\
-             vfmadd231ps ymm0, ymm14, ymm12\n\
-             vfmadd231ps ymm1, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a0} + {lda2} + 8]\n\
-             vfmadd231ps ymm2, ymm15, ymm12\n\
-             vfmadd231ps ymm3, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 8]\n\
-             vfmadd231ps ymm4, ymm14, ymm12\n\
-             vfmadd231ps ymm5, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a3} + {lda} + 8]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + {lda2} + 8]\n\
-             vfmadd231ps ymm8, ymm14, ymm12\n\
-             vfmadd231ps ymm9, ymm14, ymm13\n\
-             vfmadd231ps ymm10, ymm15, ymm12\n\
-             vfmadd231ps ymm11, ymm15, ymm13\n\
-             vmovaps ymm12, [{b} + 192]\n\
-             vmovaps ymm13, [{b} + 224]\n\
-             vbroadcastss ymm14, dword ptr [{a0} + 12]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 12]\n\
-             vfmadd231ps ymm0, ymm14, ymm12\n\
-             vfmadd231ps ymm1, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a0} + {lda2} + 12]\n\
-             vfmadd231ps ymm2, ymm15, ymm12\n\
-             vfmadd231ps ymm3, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 12]\n\
-             vfmadd231ps ymm4, ymm14, ymm12\n\
-             vfmadd231ps ymm5, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a3} + {lda} + 12]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + {lda2} + 12]\n\
-             vfmadd231ps ymm8, ymm14, ymm12\n\
-             vfmadd231ps ymm9, ymm14, ymm13\n\
-             vfmadd231ps ymm10, ymm15, ymm12\n\
-             vfmadd231ps ymm11, ymm15, ymm13\n\
-             add {a0}, 16\n\
-             add {a3}, 16\n\
-             add {b}, 256\n\
-             sub {k}, 4\n\
-             cmp {k}, 4\n\
-             jae 4b\n\
-             5:\n\
-             test {k}, {k}\n\
-             jz ", $done_label, "\n\
-             7:\n\
-             vmovaps ymm12, [{b} + 0]\n\
-             vmovaps ymm13, [{b} + 32]\n\
-             vbroadcastss ymm14, dword ptr [{a0}]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda}]\n\
-             vfmadd231ps ymm0, ymm14, ymm12\n\
-             vfmadd231ps ymm1, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a0} + {lda2}]\n\
-             vfmadd231ps ymm2, ymm15, ymm12\n\
-             vfmadd231ps ymm3, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3}]\n\
-             vfmadd231ps ymm4, ymm14, ymm12\n\
-             vfmadd231ps ymm5, ymm14, ymm13\n\
-             vbroadcastss ymm14, dword ptr [{a3} + {lda}]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vbroadcastss ymm15, dword ptr [{a3} + {lda2}]\n\
-             vfmadd231ps ymm8, ymm14, ymm12\n\
-             vfmadd231ps ymm9, ymm14, ymm13\n\
-             vfmadd231ps ymm10, ymm15, ymm12\n\
-             vfmadd231ps ymm11, ymm15, ymm13\n\
-             add {a0}, 4\n\
-             add {a3}, 4\n\
-             add {b}, 64\n\
-             dec {k}\n\
-             jnz 7b\n"
+            "vmovaps ymm0,  [", $r, " + 0]\nvmovaps ymm1,  [", $r, " + 32]\n\
+             vmovaps ymm2,  [", $r, " + 64]\nvmovaps ymm3,  [", $r, " + 96]\n\
+             vmovaps ymm4,  [", $r, " + 128]\nvmovaps ymm5,  [", $r, " + 160]\n\
+             vmovaps ymm6,  [", $r, " + 192]\nvmovaps ymm7,  [", $r, " + 224]\n\
+             vmovaps ymm8,  [", $r, " + 256]\nvmovaps ymm9,  [", $r, " + 288]\n\
+             vmovaps ymm10, [", $r, " + 320]\nvmovaps ymm11, [", $r, " + 352]\n"
+        )
+    };
+    (store $r:literal) => {
+        concat!(
+            "vmovaps [", $r, " + 0],   ymm0\nvmovaps [", $r, " + 32],  ymm1\n\
+             vmovaps [", $r, " + 64],  ymm2\nvmovaps [", $r, " + 96],  ymm3\n\
+             vmovaps [", $r, " + 128], ymm4\nvmovaps [", $r, " + 160], ymm5\n\
+             vmovaps [", $r, " + 192], ymm6\nvmovaps [", $r, " + 224], ymm7\n\
+             vmovaps [", $r, " + 256], ymm8\nvmovaps [", $r, " + 288], ymm9\n\
+             vmovaps [", $r, " + 320], ymm10\nvmovaps [", $r, " + 352], ymm11\n"
         )
     };
 }
 
-/// 4x K-unrolled `4x24` FMA body (uses labels 4, 5, 7). Expects `lda2 = 2*lda`, `a3 = a0 + 3*lda`.
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_kstep_6x16 {
+    ($a:literal, $b0:literal, $b1:literal) => {
+        concat!(
+            "vmovaps ymm12, [{b} + ", $b0, "]\n\
+             vmovaps ymm13, [{b} + ", $b1, "]\n\
+             vbroadcastss ymm14, dword ptr [{a0}", $a, "]\n\
+             vbroadcastss ymm15, dword ptr [{a0} + {lda}", $a, "]\n\
+             vfmadd231ps ymm0, ymm14, ymm12\nvfmadd231ps ymm1, ymm14, ymm13\n\
+             vbroadcastss ymm14, dword ptr [{a0} + {lda2}", $a, "]\n\
+             vfmadd231ps ymm2, ymm15, ymm12\nvfmadd231ps ymm3, ymm15, ymm13\n\
+             vbroadcastss ymm15, dword ptr [{a3}", $a, "]\n\
+             vfmadd231ps ymm4, ymm14, ymm12\nvfmadd231ps ymm5, ymm14, ymm13\n\
+             vbroadcastss ymm14, dword ptr [{a3} + {lda}", $a, "]\n\
+             vfmadd231ps ymm6, ymm15, ymm12\nvfmadd231ps ymm7, ymm15, ymm13\n\
+             vbroadcastss ymm15, dword ptr [{a3} + {lda2}", $a, "]\n\
+             vfmadd231ps ymm8, ymm14, ymm12\nvfmadd231ps ymm9, ymm14, ymm13\n\
+             vfmadd231ps ymm10, ymm15, ymm12\nvfmadd231ps ymm11, ymm15, ymm13\n"
+        )
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_kstep_4x24 {
+    ($a:literal, $b0:literal, $b1:literal, $b2:literal) => {
+        concat!(
+            "vmovaps ymm12, [{b} + ", $b0, "]\n\
+             vmovaps ymm13, [{b} + ", $b1, "]\n\
+             vmovaps ymm14, [{b} + ", $b2, "]\n\
+             vbroadcastss ymm15, dword ptr [{a0}", $a, "]\n\
+             vfmadd231ps ymm0, ymm15, ymm12\nvfmadd231ps ymm1, ymm15, ymm13\nvfmadd231ps ymm2, ymm15, ymm14\n\
+             vbroadcastss ymm15, dword ptr [{a0} + {lda}", $a, "]\n\
+             vfmadd231ps ymm3, ymm15, ymm12\nvfmadd231ps ymm4, ymm15, ymm13\nvfmadd231ps ymm5, ymm15, ymm14\n\
+             vbroadcastss ymm15, dword ptr [{a0} + {lda2}", $a, "]\n\
+             vfmadd231ps ymm6, ymm15, ymm12\nvfmadd231ps ymm7, ymm15, ymm13\nvfmadd231ps ymm8, ymm15, ymm14\n\
+             vbroadcastss ymm15, dword ptr [{a3}", $a, "]\n\
+             vfmadd231ps ymm9, ymm15, ymm12\nvfmadd231ps ymm10, ymm15, ymm13\nvfmadd231ps ymm11, ymm15, ymm14\n"
+        )
+    };
+}
+
+/// 4x K-unrolled `6x16` FMA body (labels 4, 5, 7). Expects `lda2 = 2*lda`, `a3 = a0 + 3*lda`.
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_kloop_6x16 {
+    ($done:literal) => {
+        concat!(
+            "cmp {k}, 4\njb 5f\n4:\nprefetcht0 [{b} + 512]\n",
+            asm_kstep_6x16!("", "0", "32"),
+            asm_kstep_6x16!(" + 4", "64", "96"),
+            asm_kstep_6x16!(" + 8", "128", "160"),
+            asm_kstep_6x16!(" + 12", "192", "224"),
+            "add {a0}, 16\nadd {a3}, 16\nadd {b}, 256\nsub {k}, 4\ncmp {k}, 4\njae 4b\n5:\n\
+             test {k}, {k}\njz ", $done, "\n7:\n",
+            asm_kstep_6x16!("", "0", "32"),
+            "add {a0}, 4\nadd {a3}, 4\nadd {b}, 64\ndec {k}\njnz 7b\n"
+        )
+    };
+}
+
+/// 4x K-unrolled `4x24` FMA body (labels 4, 5, 7). Expects `lda2 = 2*lda`, `a3 = a0 + 3*lda`.
 #[cfg(target_arch = "x86_64")]
 macro_rules! asm_kloop_4x24 {
-    ($done_label:literal) => {
+    ($done:literal) => {
         concat!(
-            "cmp {k}, 4\n\
-             jb 5f\n\
-             4:\n\
-             prefetcht0 [{b} + 768]\n\
-             vmovaps ymm12, [{b} + 0]\n\
-             vmovaps ymm13, [{b} + 32]\n\
-             vmovaps ymm14, [{b} + 64]\n\
-             vbroadcastss ymm15, dword ptr [{a0}]\n\
-             vfmadd231ps ymm0, ymm15, ymm12\n\
-             vfmadd231ps ymm1, ymm15, ymm13\n\
-             vfmadd231ps ymm2, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda}]\n\
-             vfmadd231ps ymm3, ymm15, ymm12\n\
-             vfmadd231ps ymm4, ymm15, ymm13\n\
-             vfmadd231ps ymm5, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda2}]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vfmadd231ps ymm8, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a3}]\n\
-             vfmadd231ps ymm9,  ymm15, ymm12\n\
-             vfmadd231ps ymm10, ymm15, ymm13\n\
-             vfmadd231ps ymm11, ymm15, ymm14\n\
-             vmovaps ymm12, [{b} + 96]\n\
-             vmovaps ymm13, [{b} + 128]\n\
-             vmovaps ymm14, [{b} + 160]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + 4]\n\
-             vfmadd231ps ymm0, ymm15, ymm12\n\
-             vfmadd231ps ymm1, ymm15, ymm13\n\
-             vfmadd231ps ymm2, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 4]\n\
-             vfmadd231ps ymm3, ymm15, ymm12\n\
-             vfmadd231ps ymm4, ymm15, ymm13\n\
-             vfmadd231ps ymm5, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda2} + 4]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vfmadd231ps ymm8, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 4]\n\
-             vfmadd231ps ymm9,  ymm15, ymm12\n\
-             vfmadd231ps ymm10, ymm15, ymm13\n\
-             vfmadd231ps ymm11, ymm15, ymm14\n\
-             vmovaps ymm12, [{b} + 192]\n\
-             vmovaps ymm13, [{b} + 224]\n\
-             vmovaps ymm14, [{b} + 256]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + 8]\n\
-             vfmadd231ps ymm0, ymm15, ymm12\n\
-             vfmadd231ps ymm1, ymm15, ymm13\n\
-             vfmadd231ps ymm2, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 8]\n\
-             vfmadd231ps ymm3, ymm15, ymm12\n\
-             vfmadd231ps ymm4, ymm15, ymm13\n\
-             vfmadd231ps ymm5, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda2} + 8]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vfmadd231ps ymm8, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 8]\n\
-             vfmadd231ps ymm9,  ymm15, ymm12\n\
-             vfmadd231ps ymm10, ymm15, ymm13\n\
-             vfmadd231ps ymm11, ymm15, ymm14\n\
-             vmovaps ymm12, [{b} + 288]\n\
-             vmovaps ymm13, [{b} + 320]\n\
-             vmovaps ymm14, [{b} + 352]\n\
-             vbroadcastss ymm15, dword ptr [{a0} + 12]\n\
-             vfmadd231ps ymm0, ymm15, ymm12\n\
-             vfmadd231ps ymm1, ymm15, ymm13\n\
-             vfmadd231ps ymm2, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda} + 12]\n\
-             vfmadd231ps ymm3, ymm15, ymm12\n\
-             vfmadd231ps ymm4, ymm15, ymm13\n\
-             vfmadd231ps ymm5, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda2} + 12]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vfmadd231ps ymm8, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a3} + 12]\n\
-             vfmadd231ps ymm9,  ymm15, ymm12\n\
-             vfmadd231ps ymm10, ymm15, ymm13\n\
-             vfmadd231ps ymm11, ymm15, ymm14\n\
-             add {a0}, 16\n\
-             add {a3}, 16\n\
-             add {b}, 384\n\
-             sub {k}, 4\n\
-             cmp {k}, 4\n\
-             jae 4b\n\
-             5:\n\
-             test {k}, {k}\n\
-             jz ", $done_label, "\n\
-             7:\n\
-             vmovaps ymm12, [{b} + 0]\n\
-             vmovaps ymm13, [{b} + 32]\n\
-             vmovaps ymm14, [{b} + 64]\n\
-             vbroadcastss ymm15, dword ptr [{a0}]\n\
-             vfmadd231ps ymm0, ymm15, ymm12\n\
-             vfmadd231ps ymm1, ymm15, ymm13\n\
-             vfmadd231ps ymm2, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda}]\n\
-             vfmadd231ps ymm3, ymm15, ymm12\n\
-             vfmadd231ps ymm4, ymm15, ymm13\n\
-             vfmadd231ps ymm5, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a0} + {lda2}]\n\
-             vfmadd231ps ymm6, ymm15, ymm12\n\
-             vfmadd231ps ymm7, ymm15, ymm13\n\
-             vfmadd231ps ymm8, ymm15, ymm14\n\
-             vbroadcastss ymm15, dword ptr [{a3}]\n\
-             vfmadd231ps ymm9,  ymm15, ymm12\n\
-             vfmadd231ps ymm10, ymm15, ymm13\n\
-             vfmadd231ps ymm11, ymm15, ymm14\n\
-             add {a0}, 4\n\
-             add {a3}, 4\n\
-             add {b}, 96\n\
-             dec {k}\n\
-             jnz 7b\n"
+            "cmp {k}, 4\njb 5f\n4:\nprefetcht0 [{b} + 768]\n",
+            asm_kstep_4x24!("", "0", "32", "64"),
+            asm_kstep_4x24!(" + 4", "96", "128", "160"),
+            asm_kstep_4x24!(" + 8", "192", "224", "256"),
+            asm_kstep_4x24!(" + 12", "288", "320", "352"),
+            "add {a0}, 16\nadd {a3}, 16\nadd {b}, 384\nsub {k}, 4\ncmp {k}, 4\njae 4b\n5:\n\
+             test {k}, {k}\njz ", $done, "\n7:\n",
+            asm_kstep_4x24!("", "0", "32", "64"),
+            "add {a0}, 4\nadd {a3}, 4\nadd {b}, 96\ndec {k}\njnz 7b\n"
         )
     };
 }
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! asm_epi_bias_6x16 {
-    () => {
-        "vmovups ymm12, [{bias} + 0]\n\
-         vmovups ymm13, [{bias} + 32]\n\
-         vaddps ymm0,  ymm0,  ymm12\n\
-         vaddps ymm1,  ymm1,  ymm13\n\
-         vaddps ymm2,  ymm2,  ymm12\n\
-         vaddps ymm3,  ymm3,  ymm13\n\
-         vaddps ymm4,  ymm4,  ymm12\n\
-         vaddps ymm5,  ymm5,  ymm13\n\
-         vaddps ymm6,  ymm6,  ymm12\n\
-         vaddps ymm7,  ymm7,  ymm13\n\
-         vaddps ymm8,  ymm8,  ymm12\n\
-         vaddps ymm9,  ymm9,  ymm13\n\
-         vaddps ymm10, ymm10, ymm12\n\
-         vaddps ymm11, ymm11, ymm13\n"
-    };
-}
-
-#[cfg(target_arch = "x86_64")]
-macro_rules! asm_epi_res_6x16 {
-    () => {
-        "lea {lda2}, [{ldr} + {ldr}]\n\
-         lea {a3}, [{res} + {lda2}]\n\
-         add {a3}, {ldr}\n\
-         vaddps ymm0,  ymm0,  ymmword ptr [{res}]\n\
-         vaddps ymm1,  ymm1,  ymmword ptr [{res} + 32]\n\
-         vaddps ymm2,  ymm2,  ymmword ptr [{res} + {ldr}]\n\
-         vaddps ymm3,  ymm3,  ymmword ptr [{res} + {ldr} + 32]\n\
-         vaddps ymm4,  ymm4,  ymmword ptr [{res} + {lda2}]\n\
-         vaddps ymm5,  ymm5,  ymmword ptr [{res} + {lda2} + 32]\n\
-         vaddps ymm6,  ymm6,  ymmword ptr [{a3}]\n\
-         vaddps ymm7,  ymm7,  ymmword ptr [{a3} + 32]\n\
-         vaddps ymm8,  ymm8,  ymmword ptr [{a3} + {ldr}]\n\
-         vaddps ymm9,  ymm9,  ymmword ptr [{a3} + {ldr} + 32]\n\
-         vaddps ymm10, ymm10, ymmword ptr [{a3} + {lda2}]\n\
-         vaddps ymm11, ymm11, ymmword ptr [{a3} + {lda2} + 32]\n"
-    };
-}
-
-#[cfg(target_arch = "x86_64")]
-macro_rules! asm_epi_relu_ymm0_11 {
-    () => {
-        "vxorps ymm14, ymm14, ymm14\n\
-         vmaxps ymm0,  ymm0,  ymm14\n\
-         vmaxps ymm1,  ymm1,  ymm14\n\
-         vmaxps ymm2,  ymm2,  ymm14\n\
-         vmaxps ymm3,  ymm3,  ymm14\n\
-         vmaxps ymm4,  ymm4,  ymm14\n\
-         vmaxps ymm5,  ymm5,  ymm14\n\
-         vmaxps ymm6,  ymm6,  ymm14\n\
-         vmaxps ymm7,  ymm7,  ymm14\n\
-         vmaxps ymm8,  ymm8,  ymm14\n\
-         vmaxps ymm9,  ymm9,  ymm14\n\
-         vmaxps ymm10, ymm10, ymm14\n\
-         vmaxps ymm11, ymm11, ymm14\n"
-    };
-}
-
-#[cfg(target_arch = "x86_64")]
-macro_rules! asm_store_6x16 {
-    () => {
-        "lea {lda2}, [{ldc} + {ldc}]\n\
-         lea {a3}, [{out} + {lda2}]\n\
-         add {a3}, {ldc}\n\
-         vmovups [{out}],               ymm0\n\
-         vmovups [{out} + 32],          ymm1\n\
-         vmovups [{out} + {ldc}],       ymm2\n\
-         vmovups [{out} + {ldc} + 32],  ymm3\n\
-         vmovups [{out} + {lda2}],      ymm4\n\
-         vmovups [{out} + {lda2} + 32], ymm5\n\
-         vmovups [{a3}],                ymm6\n\
-         vmovups [{a3} + 32],           ymm7\n\
-         vmovups [{a3} + {ldc}],        ymm8\n\
-         vmovups [{a3} + {ldc} + 32],   ymm9\n\
-         vmovups [{a3} + {lda2}],       ymm10\n\
-         vmovups [{a3} + {lda2} + 32],  ymm11\n"
+    () => { asm_epi_bias_6x16!("{bias}") };
+    ($reg:literal) => {
+        concat!(
+            "vmovups ymm12, [", $reg, " + 0]\nvmovups ymm13, [", $reg, " + 32]\n\
+             vaddps ymm0, ymm0, ymm12\nvaddps ymm1, ymm1, ymm13\n\
+             vaddps ymm2, ymm2, ymm12\nvaddps ymm3, ymm3, ymm13\n\
+             vaddps ymm4, ymm4, ymm12\nvaddps ymm5, ymm5, ymm13\n\
+             vaddps ymm6, ymm6, ymm12\nvaddps ymm7, ymm7, ymm13\n\
+             vaddps ymm8, ymm8, ymm12\nvaddps ymm9, ymm9, ymm13\n\
+             vaddps ymm10, ymm10, ymm12\nvaddps ymm11, ymm11, ymm13\n"
+        )
     };
 }
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! asm_epi_bias_4x24 {
     () => {
-        "vmovups ymm12, [{bias} + 0]\n\
-         vmovups ymm13, [{bias} + 32]\n\
-         vmovups ymm14, [{bias} + 64]\n\
-         vaddps ymm0,  ymm0,  ymm12\n\
-         vaddps ymm1,  ymm1,  ymm13\n\
-         vaddps ymm2,  ymm2,  ymm14\n\
-         vaddps ymm3,  ymm3,  ymm12\n\
-         vaddps ymm4,  ymm4,  ymm13\n\
-         vaddps ymm5,  ymm5,  ymm14\n\
-         vaddps ymm6,  ymm6,  ymm12\n\
-         vaddps ymm7,  ymm7,  ymm13\n\
-         vaddps ymm8,  ymm8,  ymm14\n\
-         vaddps ymm9,  ymm9,  ymm12\n\
-         vaddps ymm10, ymm10, ymm13\n\
-         vaddps ymm11, ymm11, ymm14\n"
+        "vmovups ymm12, [{bias} + 0]\nvmovups ymm13, [{bias} + 32]\nvmovups ymm14, [{bias} + 64]\n\
+         vaddps ymm0, ymm0, ymm12\nvaddps ymm1, ymm1, ymm13\nvaddps ymm2, ymm2, ymm14\n\
+         vaddps ymm3, ymm3, ymm12\nvaddps ymm4, ymm4, ymm13\nvaddps ymm5, ymm5, ymm14\n\
+         vaddps ymm6, ymm6, ymm12\nvaddps ymm7, ymm7, ymm13\nvaddps ymm8, ymm8, ymm14\n\
+         vaddps ymm9, ymm9, ymm12\nvaddps ymm10, ymm10, ymm13\nvaddps ymm11, ymm11, ymm14\n"
     };
 }
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! asm_epi_res_4x24 {
-    () => {
-        "lea {lda2}, [{ldr} + {ldr}]\n\
-         lea {a3}, [{res} + {lda2}]\n\
-         add {a3}, {ldr}\n\
-         vaddps ymm0,  ymm0,  ymmword ptr [{res}]\n\
-         vaddps ymm1,  ymm1,  ymmword ptr [{res} + 32]\n\
-         vaddps ymm2,  ymm2,  ymmword ptr [{res} + 64]\n\
-         vaddps ymm3,  ymm3,  ymmword ptr [{res} + {ldr}]\n\
-         vaddps ymm4,  ymm4,  ymmword ptr [{res} + {ldr} + 32]\n\
-         vaddps ymm5,  ymm5,  ymmword ptr [{res} + {ldr} + 64]\n\
-         vaddps ymm6,  ymm6,  ymmword ptr [{res} + {lda2}]\n\
-         vaddps ymm7,  ymm7,  ymmword ptr [{res} + {lda2} + 32]\n\
-         vaddps ymm8,  ymm8,  ymmword ptr [{res} + {lda2} + 64]\n\
-         vaddps ymm9,  ymm9,  ymmword ptr [{a3}]\n\
-         vaddps ymm10, ymm10, ymmword ptr [{a3} + 32]\n\
-         vaddps ymm11, ymm11, ymmword ptr [{a3} + 64]\n"
+macro_rules! asm_strided_6x16 {
+    (add, $base:literal, $ld:literal) => {
+        concat!(
+            "lea {lda2}, [", $ld, " + ", $ld, "]\nlea {a3}, [", $base, " + {lda2}]\nadd {a3}, ", $ld, "\n\
+             vaddps ymm0,  ymm0,  ymmword ptr [", $base, "]\nvaddps ymm1,  ymm1,  ymmword ptr [", $base, " + 32]\n\
+             vaddps ymm2,  ymm2,  ymmword ptr [", $base, " + ", $ld, "]\nvaddps ymm3,  ymm3,  ymmword ptr [", $base, " + ", $ld, " + 32]\n\
+             vaddps ymm4,  ymm4,  ymmword ptr [", $base, " + {lda2}]\nvaddps ymm5,  ymm5,  ymmword ptr [", $base, " + {lda2} + 32]\n\
+             vaddps ymm6,  ymm6,  ymmword ptr [{a3}]\nvaddps ymm7,  ymm7,  ymmword ptr [{a3} + 32]\n\
+             vaddps ymm8,  ymm8,  ymmword ptr [{a3} + ", $ld, "]\nvaddps ymm9,  ymm9,  ymmword ptr [{a3} + ", $ld, " + 32]\n\
+             vaddps ymm10, ymm10, ymmword ptr [{a3} + {lda2}]\nvaddps ymm11, ymm11, ymmword ptr [{a3} + {lda2} + 32]\n"
+        )
+    };
+    (store, $base:literal, $ld:literal) => {
+        concat!(
+            "lea {lda2}, [", $ld, " + ", $ld, "]\nlea {a3}, [", $base, " + {lda2}]\nadd {a3}, ", $ld, "\n\
+             vmovups [", $base, "], ymm0\nvmovups [", $base, " + 32], ymm1\n\
+             vmovups [", $base, " + ", $ld, "], ymm2\nvmovups [", $base, " + ", $ld, " + 32], ymm3\n\
+             vmovups [", $base, " + {lda2}], ymm4\nvmovups [", $base, " + {lda2} + 32], ymm5\n\
+             vmovups [{a3}], ymm6\nvmovups [{a3} + 32], ymm7\n\
+             vmovups [{a3} + ", $ld, "], ymm8\nvmovups [{a3} + ", $ld, " + 32], ymm9\n\
+             vmovups [{a3} + {lda2}], ymm10\nvmovups [{a3} + {lda2} + 32], ymm11\n"
+        )
     };
 }
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! asm_store_4x24 {
-    () => {
-        "lea {lda2}, [{ldc} + {ldc}]\n\
-         lea {a3}, [{out} + {lda2}]\n\
-         add {a3}, {ldc}\n\
-         vmovups [{out}],               ymm0\n\
-         vmovups [{out} + 32],          ymm1\n\
-         vmovups [{out} + 64],          ymm2\n\
-         vmovups [{out} + {ldc}],       ymm3\n\
-         vmovups [{out} + {ldc} + 32],  ymm4\n\
-         vmovups [{out} + {ldc} + 64],  ymm5\n\
-         vmovups [{out} + {lda2}],      ymm6\n\
-         vmovups [{out} + {lda2} + 32], ymm7\n\
-         vmovups [{out} + {lda2} + 64], ymm8\n\
-         vmovups [{a3}],                ymm9\n\
-         vmovups [{a3} + 32],           ymm10\n\
-         vmovups [{a3} + 64],           ymm11\n"
+macro_rules! asm_strided_4x24 {
+    (add, $base:literal, $ld:literal) => {
+        concat!(
+            "lea {lda2}, [", $ld, " + ", $ld, "]\nlea {a3}, [", $base, " + {lda2}]\nadd {a3}, ", $ld, "\n\
+             vaddps ymm0,  ymm0,  ymmword ptr [", $base, "]\nvaddps ymm1,  ymm1,  ymmword ptr [", $base, " + 32]\nvaddps ymm2,  ymm2,  ymmword ptr [", $base, " + 64]\n\
+             vaddps ymm3,  ymm3,  ymmword ptr [", $base, " + ", $ld, "]\nvaddps ymm4,  ymm4,  ymmword ptr [", $base, " + ", $ld, " + 32]\nvaddps ymm5,  ymm5,  ymmword ptr [", $base, " + ", $ld, " + 64]\n\
+             vaddps ymm6,  ymm6,  ymmword ptr [", $base, " + {lda2}]\nvaddps ymm7,  ymm7,  ymmword ptr [", $base, " + {lda2} + 32]\nvaddps ymm8,  ymm8,  ymmword ptr [", $base, " + {lda2} + 64]\n\
+             vaddps ymm9,  ymm9,  ymmword ptr [{a3}]\nvaddps ymm10, ymm10, ymmword ptr [{a3} + 32]\nvaddps ymm11, ymm11, ymmword ptr [{a3} + 64]\n"
+        )
+    };
+    (store, $base:literal, $ld:literal) => {
+        concat!(
+            "lea {lda2}, [", $ld, " + ", $ld, "]\nlea {a3}, [", $base, " + {lda2}]\nadd {a3}, ", $ld, "\n\
+             vmovups [", $base, "], ymm0\nvmovups [", $base, " + 32], ymm1\nvmovups [", $base, " + 64], ymm2\n\
+             vmovups [", $base, " + ", $ld, "], ymm3\nvmovups [", $base, " + ", $ld, " + 32], ymm4\nvmovups [", $base, " + ", $ld, " + 64], ymm5\n\
+             vmovups [", $base, " + {lda2}], ymm6\nvmovups [", $base, " + {lda2} + 32], ymm7\nvmovups [", $base, " + {lda2} + 64], ymm8\n\
+             vmovups [{a3}], ymm9\nvmovups [{a3} + 32], ymm10\nvmovups [{a3} + 64], ymm11\n"
+        )
     };
 }
 
-/// Aligned tile store for intermediate KC chunks and general epilogue fallback (`6x16`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ukernel_6x16_asm(
-    a_ptr: *const f32,
-    lda_bytes: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: usize,
-) {
-    let a0 = a_ptr;
-    let b = b_ptr;
-    let k_rem = k;
-    unsafe {
-        core::arch::asm!(
-            "test {acc}, {acc}",
-            "jnz 2f",
-            asm_zero_ymm0_11!(),
-            "jmp 3f",
-            "2:",
-            "vmovaps ymm0,  [{c} + 0]",
-            "vmovaps ymm1,  [{c} + 32]",
-            "vmovaps ymm2,  [{c} + 64]",
-            "vmovaps ymm3,  [{c} + 96]",
-            "vmovaps ymm4,  [{c} + 128]",
-            "vmovaps ymm5,  [{c} + 160]",
-            "vmovaps ymm6,  [{c} + 192]",
-            "vmovaps ymm7,  [{c} + 224]",
-            "vmovaps ymm8,  [{c} + 256]",
-            "vmovaps ymm9,  [{c} + 288]",
-            "vmovaps ymm10, [{c} + 320]",
-            "vmovaps ymm11, [{c} + 352]",
-            "3:",
-            "lea {lda2}, [{lda} + {lda}]",
-            "lea {a3}, [{a0} + {lda2}]",
-            "add {a3}, {lda}",
-            asm_kloop_6x16!("6f"),
-            "6:",
-            "vmovaps [{c} + 0],   ymm0",
-            "vmovaps [{c} + 32],  ymm1",
-            "vmovaps [{c} + 64],  ymm2",
-            "vmovaps [{c} + 96],  ymm3",
-            "vmovaps [{c} + 128], ymm4",
-            "vmovaps [{c} + 160], ymm5",
-            "vmovaps [{c} + 192], ymm6",
-            "vmovaps [{c} + 224], ymm7",
-            "vmovaps [{c} + 256], ymm8",
-            "vmovaps [{c} + 288], ymm9",
-            "vmovaps [{c} + 320], ymm10",
-            "vmovaps [{c} + 352], ymm11",
-            a0 = inout(reg) a0 => _,
-            b = inout(reg) b => _,
-            k = inout(reg) k_rem => _,
-            lda = in(reg) lda_bytes,
-            c = in(reg) c_ptr,
-            acc = in(reg) accumulate,
-            lda2 = out(reg) _,
-            a3 = out(reg) _,
-            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-            options(nostack),
-        );
-    }
-}
+macro_rules! asm_zero { () => { asm_ymm0_11!(zero) }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_load_a3 { () => { asm_ymm0_11!(load "{a3}") }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_epi_relu { () => { asm_ymm0_11!(relu) }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_epi_res_6x16 { () => { asm_strided_6x16!(add, "{res}", "{ldr}") }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_store_6x16 { () => { asm_strided_6x16!(store, "{out}", "{ldc}") }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_epi_res_4x24 { () => { asm_strided_4x24!(add, "{res}", "{ldr}") }; }
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_store_4x24 { () => { asm_strided_4x24!(store, "{out}", "{ldc}") }; }
 
-/// Aligned tile store for intermediate KC chunks and general epilogue fallback (`4x24`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ukernel_4x24_asm(
-    a_ptr: *const f32,
-    lda_bytes: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: usize,
-) {
-    let a0 = a_ptr;
-    let b = b_ptr;
-    let k_rem = k;
-    unsafe {
-        core::arch::asm!(
-            "test {acc}, {acc}",
-            "jnz 2f",
-            asm_zero_ymm0_11!(),
-            "jmp 3f",
-            "2:",
-            "vmovaps ymm0,  [{c} + 0]",
-            "vmovaps ymm1,  [{c} + 32]",
-            "vmovaps ymm2,  [{c} + 64]",
-            "vmovaps ymm3,  [{c} + 96]",
-            "vmovaps ymm4,  [{c} + 128]",
-            "vmovaps ymm5,  [{c} + 160]",
-            "vmovaps ymm6,  [{c} + 192]",
-            "vmovaps ymm7,  [{c} + 224]",
-            "vmovaps ymm8,  [{c} + 256]",
-            "vmovaps ymm9,  [{c} + 288]",
-            "vmovaps ymm10, [{c} + 320]",
-            "vmovaps ymm11, [{c} + 352]",
-            "3:",
-            "lea {lda2}, [{lda} + {lda}]",
-            "lea {a3}, [{a0} + {lda2}]",
-            "add {a3}, {lda}",
-            asm_kloop_4x24!("6f"),
-            "6:",
-            "vmovaps [{c} + 0],   ymm0",
-            "vmovaps [{c} + 32],  ymm1",
-            "vmovaps [{c} + 64],  ymm2",
-            "vmovaps [{c} + 96],  ymm3",
-            "vmovaps [{c} + 128], ymm4",
-            "vmovaps [{c} + 160], ymm5",
-            "vmovaps [{c} + 192], ymm6",
-            "vmovaps [{c} + 224], ymm7",
-            "vmovaps [{c} + 256], ymm8",
-            "vmovaps [{c} + 288], ymm9",
-            "vmovaps [{c} + 320], ymm10",
-            "vmovaps [{c} + 352], ymm11",
-            a0 = inout(reg) a0 => _,
-            b = inout(reg) b => _,
-            k = inout(reg) k_rem => _,
-            lda = in(reg) lda_bytes,
-            c = in(reg) c_ptr,
-            acc = in(reg) accumulate,
-            lda2 = out(reg) _,
-            a3 = out(reg) _,
-            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-            options(nostack),
-        );
-    }
-}
-
-/// 4x K-unrolled `2x24` inline ASM tail kernel (used for `rm == 2` on `N24` panels).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ukernel_2x24_asm(
-    a_ptr: *const f32,
-    lda_bytes: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: usize,
-) {
-    let a0 = a_ptr;
-    let b = b_ptr;
-    let k_rem = k;
-    unsafe {
-        core::arch::asm!(
-            "test {acc}, {acc}",
-            "jnz 2f",
-            "vxorps ymm0, ymm0, ymm0",
-            "vxorps ymm1, ymm1, ymm1",
-            "vxorps ymm2, ymm2, ymm2",
-            "vxorps ymm3, ymm3, ymm3",
-            "vxorps ymm4, ymm4, ymm4",
-            "vxorps ymm5, ymm5, ymm5",
-            "jmp 3f",
-            "2:",
-            "vmovaps ymm0, [{c} + 0]",
-            "vmovaps ymm1, [{c} + 32]",
-            "vmovaps ymm2, [{c} + 64]",
-            "vmovaps ymm3, [{c} + 96]",
-            "vmovaps ymm4, [{c} + 128]",
-            "vmovaps ymm5, [{c} + 160]",
-            "3:",
-            "cmp {k}, 4",
-            "jb 5f",
-            "4:",
-            "vmovaps ymm12, [{b} + 0]",
-            "vmovaps ymm13, [{b} + 32]",
-            "vmovaps ymm14, [{b} + 64]",
-            "vbroadcastss ymm15, dword ptr [{a0}]",
-            "vfmadd231ps ymm0, ymm15, ymm12",
-            "vfmadd231ps ymm1, ymm15, ymm13",
-            "vfmadd231ps ymm2, ymm15, ymm14",
-            "vbroadcastss ymm15, dword ptr [{a0} + {lda}]",
-            "vfmadd231ps ymm3, ymm15, ymm12",
-            "vfmadd231ps ymm4, ymm15, ymm13",
-            "vfmadd231ps ymm5, ymm15, ymm14",
-            "vmovaps ymm12, [{b} + 96]",
-            "vmovaps ymm13, [{b} + 128]",
-            "vmovaps ymm14, [{b} + 160]",
-            "vbroadcastss ymm15, dword ptr [{a0} + 4]",
-            "vfmadd231ps ymm0, ymm15, ymm12",
-            "vfmadd231ps ymm1, ymm15, ymm13",
-            "vfmadd231ps ymm2, ymm15, ymm14",
-            "vbroadcastss ymm15, dword ptr [{a0} + {lda} + 4]",
-            "vfmadd231ps ymm3, ymm15, ymm12",
-            "vfmadd231ps ymm4, ymm15, ymm13",
-            "vfmadd231ps ymm5, ymm15, ymm14",
-            "vmovaps ymm12, [{b} + 192]",
-            "vmovaps ymm13, [{b} + 224]",
-            "vmovaps ymm14, [{b} + 256]",
-            "vbroadcastss ymm15, dword ptr [{a0} + 8]",
-            "vfmadd231ps ymm0, ymm15, ymm12",
-            "vfmadd231ps ymm1, ymm15, ymm13",
-            "vfmadd231ps ymm2, ymm15, ymm14",
-            "vbroadcastss ymm15, dword ptr [{a0} + {lda} + 8]",
-            "vfmadd231ps ymm3, ymm15, ymm12",
-            "vfmadd231ps ymm4, ymm15, ymm13",
-            "vfmadd231ps ymm5, ymm15, ymm14",
-            "vmovaps ymm12, [{b} + 288]",
-            "vmovaps ymm13, [{b} + 320]",
-            "vmovaps ymm14, [{b} + 352]",
-            "vbroadcastss ymm15, dword ptr [{a0} + 12]",
-            "vfmadd231ps ymm0, ymm15, ymm12",
-            "vfmadd231ps ymm1, ymm15, ymm13",
-            "vfmadd231ps ymm2, ymm15, ymm14",
-            "vbroadcastss ymm15, dword ptr [{a0} + {lda} + 12]",
-            "vfmadd231ps ymm3, ymm15, ymm12",
-            "vfmadd231ps ymm4, ymm15, ymm13",
-            "vfmadd231ps ymm5, ymm15, ymm14",
-            "add {a0}, 16",
-            "add {b}, 384",
-            "sub {k}, 4",
-            "cmp {k}, 4",
-            "jae 4b",
-            "5:",
-            "test {k}, {k}",
-            "jz 6f",
-            "7:",
-            "vmovaps ymm12, [{b} + 0]",
-            "vmovaps ymm13, [{b} + 32]",
-            "vmovaps ymm14, [{b} + 64]",
-            "vbroadcastss ymm15, dword ptr [{a0}]",
-            "vfmadd231ps ymm0, ymm15, ymm12",
-            "vfmadd231ps ymm1, ymm15, ymm13",
-            "vfmadd231ps ymm2, ymm15, ymm14",
-            "vbroadcastss ymm15, dword ptr [{a0} + {lda}]",
-            "vfmadd231ps ymm3, ymm15, ymm12",
-            "vfmadd231ps ymm4, ymm15, ymm13",
-            "vfmadd231ps ymm5, ymm15, ymm14",
-            "add {a0}, 4",
-            "add {b}, 96",
-            "dec {k}",
-            "jnz 7b",
-            "6:",
-            "vmovaps [{c} + 0],   ymm0",
-            "vmovaps [{c} + 32],  ymm1",
-            "vmovaps [{c} + 64],  ymm2",
-            "vmovaps [{c} + 96],  ymm3",
-            "vmovaps [{c} + 128], ymm4",
-            "vmovaps [{c} + 160], ymm5",
-            a0 = inout(reg) a0 => _,
-            b = inout(reg) b => _,
-            k = inout(reg) k_rem => _,
-            lda = in(reg) lda_bytes,
-            c = in(reg) c_ptr,
-            acc = in(reg) accumulate,
-            out("ymm0") _, out("ymm1") _, out("ymm2") _,
-            out("ymm3") _, out("ymm4") _, out("ymm5") _,
-            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-            options(nostack),
-        );
-    }
-}
-
-// The zero-init kernel clobbers a3; the accumulating kernel first loads through it.
-#[cfg(target_arch = "x86_64")]
-macro_rules! specialized_ukernel {
-    ($name:ident, $kloop:ident, $store:ident, $init:ident, [$($acc:ident)?], [$($scratch:ident)?],
-     [$($input:ident: $ty:ty),*], [$($epi:ident),*]) => {
+macro_rules! define_base_ukernel {
+    ($name:ident, $kloop:ident) => {
         #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $name(
-            a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize,
-            $($acc: *const f32,)?
-            $($input: $ty,)*
-            out_ptr: *mut f32, ldc_bytes: usize,
-        ) {
+        unsafe fn $name(a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize, c_ptr: *mut f32, accumulate: usize) {
             unsafe {
                 core::arch::asm!(
-                    $init!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
+                    "test {acc}, {acc}\njnz 2f",
+                    asm_ymm0_11!(zero),
+                    "jmp 3f\n2:",
+                    asm_ymm0_11!(load "{c}"),
+                    "3:\nlea {lda2}, [{lda} + {lda}]\nlea {a3}, [{a0} + {lda2}]\nadd {a3}, {lda}",
                     $kloop!("6f"),
                     "6:",
-                    $($epi!(),)*
-                    $store!(),
-                    a0 = inout(reg) a_ptr => _,
-                    b = inout(reg) b_ptr => _,
-                    k = inout(reg) k => _,
-                    lda = in(reg) lda_bytes,
-                    $(a3 = inout(reg) $acc => _,)?
-                    $($input = in(reg) $input,)*
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    lda2 = out(reg) _,
-                    $($scratch = out(reg) _,)?
+                    asm_ymm0_11!(store "{c}"),
+                    a0 = inout(reg) a_ptr => _, b = inout(reg) b_ptr => _, k = inout(reg) k => _,
+                    lda = in(reg) lda_bytes, c = in(reg) c_ptr, acc = in(reg) accumulate,
+                    lda2 = out(reg) _, a3 = out(reg) _,
                     out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
                     out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
                     out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
@@ -1310,107 +693,73 @@ macro_rules! specialized_ukernel {
 }
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! specialized_pair {
-    ($zero:ident, $acc:ident, $kloop:ident, $store:ident, $inputs:tt, $epi:tt) => {
-        specialized_ukernel!($zero, $kloop, $store, asm_zero_ymm0_11, [], [a3], $inputs, $epi);
-        specialized_ukernel!($acc, $kloop, $store, asm_load_ymm0_11_from_a3, [acc_in], [], $inputs, $epi);
+define_base_ukernel!(ukernel_6x16_asm, asm_kloop_6x16);
+#[cfg(target_arch = "x86_64")]
+define_base_ukernel!(ukernel_4x24_asm, asm_kloop_4x24);
+
+// Zero-branch specialized fused-epilogue ASM microkernels (`raw`, `bias`, `bias_relu`, `bias_res`, `res`).
+#[cfg(target_arch = "x86_64")]
+macro_rules! specialized_ukernel {
+    ($name:ident, $kloop:ident, $store:ident, $init:ident, [$($acc:ident)?], [$($scratch:ident)?],
+     [$($input:ident: $ty:ty),*], [$($epi:ident),*]) => {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $name(
+            a_ptr: *const f32, lda_bytes: usize, b_ptr: *const f32, k: usize,
+            $($acc: *const f32,)? $($input: $ty,)* out_ptr: *mut f32, ldc_bytes: usize,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    $init!(),
+                    "lea {lda2}, [{lda} + {lda}]\nlea {a3}, [{a0} + {lda2}]\nadd {a3}, {lda}",
+                    $kloop!("6f"),
+                    "6:",
+                    $($epi!(),)*
+                    $store!(),
+                    a0 = inout(reg) a_ptr => _, b = inout(reg) b_ptr => _, k = inout(reg) k => _,
+                    lda = in(reg) lda_bytes, $(a3 = inout(reg) $acc => _,)?
+                    $($input = in(reg) $input,)* out = in(reg) out_ptr, ldc = in(reg) ldc_bytes,
+                    lda2 = out(reg) _, $($scratch = out(reg) _,)?
+                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+                    options(nostack),
+                );
+            }
+        }
     };
 }
 
-/// Macro generating ZERO-BRANCH specialized fused-epilogue inline ASM microkernels (`raw`, `bias`,
-/// `bias_relu`, `bias_res`, `res`) in both zero-init (single-KC) and acc-init (multi-KC) forms,
-/// with ZERO `FusedStoreArgs` struct indirection and ZERO epilogue branches!
 #[cfg(target_arch = "x86_64")]
 macro_rules! define_specialized_ukernels {
     ($kloop:ident, $bias_m:ident, $res_m:ident, $store_m:ident,
-     $fn_raw:ident, $fn_raw_acc:ident,
-     $fn_bias:ident, $fn_bias_acc:ident,
-     $fn_brelu:ident, $fn_brelu_acc:ident,
-     $fn_bres:ident, $fn_bres_acc:ident,
-     $fn_res:ident, $fn_res_acc:ident) => {
-        specialized_pair!($fn_raw, $fn_raw_acc, $kloop, $store_m, [], []);
-        specialized_pair!($fn_bias, $fn_bias_acc, $kloop, $store_m,
-            [bias: *const f32], [$bias_m]);
-        specialized_pair!($fn_brelu, $fn_brelu_acc, $kloop, $store_m,
-            [bias: *const f32], [$bias_m, asm_epi_relu_ymm0_11]);
-        specialized_pair!($fn_bres, $fn_bres_acc, $kloop, $store_m,
-            [bias: *const f32, res: *const f32, ldr: usize], [$bias_m, $res_m]);
-        specialized_pair!($fn_res, $fn_res_acc, $kloop, $store_m,
-            [res: *const f32, ldr: usize], [$res_m]);
+     $fn_raw:ident, $fn_bias:ident, $fn_brelu:ident, $fn_bres:ident, $fn_res:ident) => {
+        specialized_ukernel!($fn_raw, $kloop, $store_m, asm_zero, [], [a3], [], []);
+        specialized_ukernel!($fn_bias, $kloop, $store_m, asm_zero, [], [a3], [bias: *const f32], [$bias_m]);
+        specialized_ukernel!($fn_brelu, $kloop, $store_m, asm_zero, [], [a3], [bias: *const f32], [$bias_m, asm_epi_relu]);
+        specialized_ukernel!($fn_bres, $kloop, $store_m, asm_zero, [], [a3], [bias: *const f32, res: *const f32, ldr: usize], [$bias_m, $res_m]);
+        specialized_ukernel!($fn_res, $kloop, $store_m, asm_zero, [], [a3], [res: *const f32, ldr: usize], [$res_m]);
     };
 }
 
 #[cfg(target_arch = "x86_64")]
 define_specialized_ukernels!(
     asm_kloop_6x16, asm_epi_bias_6x16, asm_epi_res_6x16, asm_store_6x16,
-    ukernel_6x16_raw_asm, ukernel_6x16_raw_acc_asm,
-    ukernel_6x16_bias_asm, ukernel_6x16_bias_acc_asm,
-    ukernel_6x16_bias_relu_asm, ukernel_6x16_bias_relu_acc_asm,
-    ukernel_6x16_bias_res_asm, ukernel_6x16_bias_res_acc_asm,
-    ukernel_6x16_res_asm, ukernel_6x16_res_acc_asm
+    ukernel_6x16_raw_asm, ukernel_6x16_bias_asm, ukernel_6x16_bias_relu_asm, ukernel_6x16_bias_res_asm, ukernel_6x16_res_asm
 );
-
 #[cfg(target_arch = "x86_64")]
 define_specialized_ukernels!(
     asm_kloop_4x24, asm_epi_bias_4x24, asm_epi_res_4x24, asm_store_4x24,
-    ukernel_4x24_raw_asm, ukernel_4x24_raw_acc_asm,
-    ukernel_4x24_bias_asm, ukernel_4x24_bias_acc_asm,
-    ukernel_4x24_bias_relu_asm, ukernel_4x24_bias_relu_acc_asm,
-    ukernel_4x24_bias_res_asm, ukernel_4x24_bias_res_acc_asm,
-    ukernel_4x24_res_asm, ukernel_4x24_res_acc_asm
+    ukernel_4x24_raw_asm, ukernel_4x24_bias_asm, ukernel_4x24_bias_relu_asm, ukernel_4x24_bias_res_asm, ukernel_4x24_res_asm
 );
-
-/// Single-call fused `6x16` GEMM + Bias + 8-chain direct-in-`x` GELU + store ASM (`bb_pw1` hot path!):
-/// - Adds `bias[0..16]` in-register to all 6 rows (loads bias ONCE instead of 3x!)
-/// - Never spills raw accumulators; keeps rows 0..1 live in `ymm0..ymm3` into pair 0
-/// - Pins `abs_mask` (`ymm15`) and `sat_x` (`ymm14`) across all 3 row-pairs
-/// - Eliminates `inv_sqrt2` multiply by using direct-in-`x` `[5/5]` minimax coefficients (`GELU_CONSTS`)
+// Multi-KC final-chunk accumulators for Stage 3 PW2 (`K > 384`, `Bias` + `BiasRes`).
 #[cfg(target_arch = "x86_64")]
-macro_rules! asm_epilogue_6x16_bias_gelu {
-    () => {
-        concat!(
-            asm_epi_bias_6x16!(),
-            "vmovaps [{buf} + 0],   ymm0\n\
-             vmovaps [{buf} + 32],  ymm1\n\
-             vmovaps [{buf} + 64],  ymm2\n\
-             vmovaps [{buf} + 96],  ymm3\n\
-             vmovaps [{buf} + 128], ymm4\n\
-             vmovaps [{buf} + 160], ymm5\n\
-             vmovaps [{buf} + 192], ymm6\n\
-             vmovaps [{buf} + 224], ymm7\n\
-             vmovaps [{buf} + 256], ymm8\n\
-             vmovaps [{buf} + 288], ymm9\n\
-             vmovaps [{buf} + 320], ymm10\n\
-             vmovaps [{buf} + 352], ymm11\n\
-             lea {a3}, [{buf} + 384]\n\
-             lea {lda2}, [{ldc} + {ldc}]\n\
-             vbroadcastss ymm15, dword ptr [{c} + 4]\n\
-             vbroadcastss ymm14, dword ptr [{c} + 8]\n\
-             mov {k}, 3\n\
-             jmp 8f\n\
-             7:\n\
-             vmovaps ymm0, [{buf} + 0]\n\
-             vmovaps ymm1, [{buf} + 32]\n\
-             vmovaps ymm2, [{buf} + 64]\n\
-             vmovaps ymm3, [{buf} + 96]\n\
-             8:\n\
-             vandps ymm0, ymm0, ymm15\n\
-             vandps ymm1, ymm1, ymm15\n\
-             vandps ymm2, ymm2, ymm15\n\
-             vandps ymm3, ymm3, ymm15\n",
-            asm_gelu_4x8!(),
-            "vmovups [{out} + 0],         ymm4\n\
-             vmovups [{out} + 32],        ymm5\n\
-             vmovups [{out} + {ldc} + 0], ymm6\n\
-             vmovups [{out} + {ldc} + 32], ymm7\n\
-             add {buf}, 128\n\
-             add {out}, {lda2}\n\
-             dec {k}\n\
-             jnz 7b\n"
-        )
-    };
-}
+specialized_ukernel!(ukernel_6x16_bias_acc_asm, asm_kloop_6x16, asm_store_6x16, asm_load_a3, [acc_in], [], [bias: *const f32], [asm_epi_bias_6x16]);
+#[cfg(target_arch = "x86_64")]
+specialized_ukernel!(ukernel_6x16_bias_res_acc_asm, asm_kloop_6x16, asm_store_6x16, asm_load_a3, [acc_in], [], [bias: *const f32, res: *const f32, ldr: usize], [asm_epi_bias_6x16, asm_epi_res_6x16]);
 
+/// Single-call fused `6x16` GEMM + Bias + 8-chain direct-in-`x` GELU + store ASM (`bb_pw1` hot path).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -1427,68 +776,28 @@ unsafe fn ukernel_6x16_bias_gelu_store_asm(
     let c_ptr = &GELU_CONSTS as *const GeluConsts;
     unsafe {
         core::arch::asm!(
-            asm_zero_ymm0_11!(),
-            "lea {lda2}, [{lda} + {lda}]",
-            "lea {a3}, [{a0} + {lda2}]",
-            "add {a3}, {lda}",
+            asm_ymm0_11!(zero),
+            "lea {lda2}, [{lda} + {lda}]\nlea {a3}, [{a0} + {lda2}]\nadd {a3}, {lda}",
             asm_kloop_6x16!("6f"),
             "6:",
-            asm_epilogue_6x16_bias_gelu!(),
-            a0 = inout(reg) a_ptr => _,
-            b = inout(reg) b_ptr => _,
-            k = inout(reg) k => _,
-            lda = in(reg) lda_bytes,
-            bias = in(reg) bias_ptr,
-            out = inout(reg) out_ptr => _,
-            ldc = in(reg) ldc_bytes,
-            buf = inout(reg) scratch => _,
-            c = in(reg) c_ptr,
-            lda2 = out(reg) _,
-            a3 = out(reg) _,
-            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-            options(nostack),
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_6x16_bias_gelu_acc_store_asm(
-    a_ptr: *const f32,
-    lda_bytes: usize,
-    b_ptr: *const f32,
-    k: usize,
-    acc_in: *const f32,
-    bias_ptr: *const f32,
-    out_ptr: *mut f32,
-    ldc_bytes: usize,
-    scratch: *mut f32,
-) {
-    let c_ptr = &GELU_CONSTS as *const GeluConsts;
-    unsafe {
-        core::arch::asm!(
-            asm_load_ymm0_11_from_a3!(),
-            "lea {lda2}, [{lda} + {lda}]",
-            "lea {a3}, [{a0} + {lda2}]",
-            "add {a3}, {lda}",
-            asm_kloop_6x16!("6f"),
-            "6:",
-            asm_epilogue_6x16_bias_gelu!(),
-            a0 = inout(reg) a_ptr => _,
-            b = inout(reg) b_ptr => _,
-            k = inout(reg) k => _,
-            lda = in(reg) lda_bytes,
-            a3 = inout(reg) acc_in => _,
-            bias = in(reg) bias_ptr,
-            out = inout(reg) out_ptr => _,
-            ldc = in(reg) ldc_bytes,
-            buf = inout(reg) scratch => _,
-            c = in(reg) c_ptr,
-            lda2 = out(reg) _,
+            asm_epi_bias_6x16!(),
+            asm_ymm0_11!(store "{buf}"),
+            "lea {a3}, [{buf} + 384]\nlea {lda2}, [{ldc} + {ldc}]\n\
+             vbroadcastss ymm15, dword ptr [{c} + 4]\nvbroadcastss ymm14, dword ptr [{c} + 8]\n\
+             mov {k}, 3\njmp 8f\n7:\n\
+             vmovaps ymm0, [{buf} + 0]\nvmovaps ymm1, [{buf} + 32]\n\
+             vmovaps ymm2, [{buf} + 64]\nvmovaps ymm3, [{buf} + 96]\n8:\n\
+             vandps ymm0, ymm0, ymm15\nvandps ymm1, ymm1, ymm15\n\
+             vandps ymm2, ymm2, ymm15\nvandps ymm3, ymm3, ymm15",
+            asm_gelu_4x8!(),
+            "vmovups [{out} + 0], ymm4\nvmovups [{out} + 32], ymm5\n\
+             vmovups [{out} + {ldc} + 0], ymm6\nvmovups [{out} + {ldc} + 32], ymm7\n\
+             add {buf}, 128\nadd {out}, {lda2}\ndec {k}\njnz 7b",
+            a0 = inout(reg) a_ptr => _, b = inout(reg) b_ptr => _, k = inout(reg) k => _,
+            lda = in(reg) lda_bytes, bias = in(reg) bias_ptr,
+            out = inout(reg) out_ptr => _, ldc = in(reg) ldc_bytes,
+            buf = inout(reg) scratch => _, c = in(reg) c_ptr,
+            lda2 = out(reg) _, a3 = out(reg) _,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
             out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
             out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
@@ -1500,124 +809,24 @@ unsafe fn ukernel_6x16_bias_gelu_acc_store_asm(
 
 /// Zero-branch multi-slice `6x16` & `4x24` inline ASM kernels for StemV6 and DB head direct convs.
 #[cfg(target_arch = "x86_64")]
-macro_rules! define_multi_k_ukernels {
-    ($kloop:ident, $bias_m:ident, $store_m:ident, $fn_raw:ident, $fn_bias:ident, $fn_brelu:ident) => {
+macro_rules! multi_k_ukernel {
+    ($name:ident, $kloop:ident, $store:ident, [$($input:ident: $ty:ty),*], [$($epi:ident),*]) => {
         #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_raw(slices: *const MultiKSlice, nslices: usize, lda_bytes: usize, out_ptr: *mut f32, ldc_bytes: usize) {
+        unsafe fn $name(slices: *const MultiKSlice, nslices: usize, lda_bytes: usize, $($input: $ty,)* out_ptr: *mut f32, ldc_bytes: usize) {
             unsafe {
                 core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "test {ns}, {ns}",
-                    "jz 6f",
-                    "21:",
-                    "mov {a0}, [{sl} + 0]",
-                    "mov {b},  [{sl} + 8]",
-                    "mov {k},  [{sl} + 16]",
-                    "add {sl}, 24",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
+                    asm_ymm0_11!(zero),
+                    "lea {lda2}, [{lda} + {lda}]\ntest {ns}, {ns}\njz 6f\n21:\n\
+                     mov {a0}, [{sl} + 0]\nmov {b}, [{sl} + 8]\nmov {k}, [{sl} + 16]\nadd {sl}, 24\n\
+                     lea {a3}, [{a0} + {lda2}]\nadd {a3}, {lda}",
                     $kloop!("2f"),
-                    "2:",
-                    "dec {ns}",
-                    "jnz 21b",
-                    "6:",
-                    $store_m!(),
-                    sl = inout(reg) slices => _,
-                    ns = inout(reg) nslices => _,
-                    lda = in(reg) lda_bytes,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    a0 = out(reg) _,
-                    b = out(reg) _,
-                    k = out(reg) _,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_bias(slices: *const MultiKSlice, nslices: usize, lda_bytes: usize, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "test {ns}, {ns}",
-                    "jz 6f",
-                    "21:",
-                    "mov {a0}, [{sl} + 0]",
-                    "mov {b},  [{sl} + 8]",
-                    "mov {k},  [{sl} + 16]",
-                    "add {sl}, 24",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("2f"),
-                    "2:",
-                    "dec {ns}",
-                    "jnz 21b",
-                    "6:",
-                    $bias_m!(),
-                    $store_m!(),
-                    sl = inout(reg) slices => _,
-                    ns = inout(reg) nslices => _,
-                    lda = in(reg) lda_bytes,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    a0 = out(reg) _,
-                    b = out(reg) _,
-                    k = out(reg) _,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
-                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                    out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
-                    out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-                    options(nostack),
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn $fn_brelu(slices: *const MultiKSlice, nslices: usize, lda_bytes: usize, bias_ptr: *const f32, out_ptr: *mut f32, ldc_bytes: usize) {
-            unsafe {
-                core::arch::asm!(
-                    asm_zero_ymm0_11!(),
-                    "lea {lda2}, [{lda} + {lda}]",
-                    "test {ns}, {ns}",
-                    "jz 6f",
-                    "21:",
-                    "mov {a0}, [{sl} + 0]",
-                    "mov {b},  [{sl} + 8]",
-                    "mov {k},  [{sl} + 16]",
-                    "add {sl}, 24",
-                    "lea {a3}, [{a0} + {lda2}]",
-                    "add {a3}, {lda}",
-                    $kloop!("2f"),
-                    "2:",
-                    "dec {ns}",
-                    "jnz 21b",
-                    "6:",
-                    $bias_m!(),
-                    asm_epi_relu_ymm0_11!(),
-                    $store_m!(),
-                    sl = inout(reg) slices => _,
-                    ns = inout(reg) nslices => _,
-                    lda = in(reg) lda_bytes,
-                    bias = in(reg) bias_ptr,
-                    out = in(reg) out_ptr,
-                    ldc = in(reg) ldc_bytes,
-                    a0 = out(reg) _,
-                    b = out(reg) _,
-                    k = out(reg) _,
-                    lda2 = out(reg) _,
-                    a3 = out(reg) _,
+                    "2:\ndec {ns}\njnz 21b\n6:",
+                    $($epi!(),)*
+                    $store!(),
+                    sl = inout(reg) slices => _, ns = inout(reg) nslices => _,
+                    lda = in(reg) lda_bytes, $($input = in(reg) $input,)*
+                    out = in(reg) out_ptr, ldc = in(reg) ldc_bytes,
+                    a0 = out(reg) _, b = out(reg) _, k = out(reg) _, lda2 = out(reg) _, a3 = out(reg) _,
                     out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
                     out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
                     out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
@@ -1630,20 +839,47 @@ macro_rules! define_multi_k_ukernels {
 }
 
 #[cfg(target_arch = "x86_64")]
+macro_rules! define_multi_k_ukernels {
+    ($kloop:ident, $bias_m:ident, $store_m:ident, $fn_raw:ident, $fn_bias:ident, $fn_brelu:ident) => {
+        multi_k_ukernel!($fn_raw, $kloop, $store_m, [], []);
+        multi_k_ukernel!($fn_bias, $kloop, $store_m, [bias: *const f32], [$bias_m]);
+        multi_k_ukernel!($fn_brelu, $kloop, $store_m, [bias: *const f32], [$bias_m, asm_epi_relu]);
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
 define_multi_k_ukernels!(
     asm_kloop_6x16, asm_epi_bias_6x16, asm_store_6x16,
     ukernel_6x16_multi_k_raw_asm, ukernel_6x16_multi_k_bias_asm, ukernel_6x16_multi_k_bias_relu_asm
 );
-
 #[cfg(target_arch = "x86_64")]
 define_multi_k_ukernels!(
     asm_kloop_4x24, asm_epi_bias_4x24, asm_store_4x24,
     ukernel_4x24_multi_k_raw_asm, ukernel_4x24_multi_k_bias_asm, ukernel_4x24_multi_k_bias_relu_asm
 );
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! asm_ctc_cmp_row {
+    (first, $y0:literal, $y1:literal, $off:literal) => {
+        concat!(
+            "vmaxps ymm12, ", $y0, ", ", $y1, "\n\
+             vbroadcastss ymm13, dword ptr [{b} + ", $off, "]\n\
+             vcmpps ymm15, ymm12, ymm13, 14\n"
+        )
+    };
+    (or, $y0:literal, $y1:literal, $off:literal) => {
+        concat!(
+            "vmaxps ymm12, ", $y0, ", ", $y1, "\n\
+             vbroadcastss ymm13, dword ptr [{b} + ", $off, "]\n\
+             vcmpps ymm12, ymm12, ymm13, 14\n\
+             vorps ymm15, ymm15, ymm12\n"
+        )
+    };
+}
+
 /// Zero-logit `6x16` CTC inline ASM microkernel: computes `A[6,K] @ B[K,16] + bias[16]` in registers,
 /// tests all 6 rows against `thresh[r] = max_val[r] - 24.0`, and writes `tile_out` ONLY if at least
-/// one lane exceeds its threshold (~97%+ of tiles perform ZERO memory stores!).
+/// one lane exceeds its threshold (~97%+ of tiles perform zero memory stores).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ukernel_6x16_ctc_asm(
@@ -1657,85 +893,24 @@ unsafe fn ukernel_6x16_ctc_asm(
     let hit: u64;
     unsafe {
         core::arch::asm!(
-            asm_zero_ymm0_11!(),
-            "lea {lda2}, [{lda} + {lda}]",
-            "lea {a3}, [{a0} + {lda2}]",
-            "add {a3}, {lda}",
+            asm_ymm0_11!(zero),
+            "lea {lda2}, [{lda} + {lda}]\nlea {a3}, [{a0} + {lda2}]\nadd {a3}, {lda}",
             asm_kloop_6x16!("6f"),
-            "6:",
-            "mov {a0}, [{args} + 0]",
-            "vmovups ymm12, [{a0}]",
-            "vmovups ymm13, [{a0} + 32]",
-            "vaddps ymm0,  ymm0,  ymm12",
-            "vaddps ymm1,  ymm1,  ymm13",
-            "vaddps ymm2,  ymm2,  ymm12",
-            "vaddps ymm3,  ymm3,  ymm13",
-            "vaddps ymm4,  ymm4,  ymm12",
-            "vaddps ymm5,  ymm5,  ymm13",
-            "vaddps ymm6,  ymm6,  ymm12",
-            "vaddps ymm7,  ymm7,  ymm13",
-            "vaddps ymm8,  ymm8,  ymm12",
-            "vaddps ymm9,  ymm9,  ymm13",
-            "vaddps ymm10, ymm10, ymm12",
-            "vaddps ymm11, ymm11, ymm13",
-
+            "6:\nmov {a0}, [{args} + 0]",
+            asm_epi_bias_6x16!("{a0}"),
             "mov {b}, [{args} + 8]",
-            "vmaxps ymm12, ymm0, ymm1",
-            "vbroadcastss ymm13, dword ptr [{b} + 0]",
-            "vcmpps ymm15, ymm12, ymm13, 14",
-
-            "vmaxps ymm12, ymm2, ymm3",
-            "vbroadcastss ymm13, dword ptr [{b} + 4]",
-            "vcmpps ymm12, ymm12, ymm13, 14",
-            "vorps ymm15, ymm15, ymm12",
-
-            "vmaxps ymm12, ymm4, ymm5",
-            "vbroadcastss ymm13, dword ptr [{b} + 8]",
-            "vcmpps ymm12, ymm12, ymm13, 14",
-            "vorps ymm15, ymm15, ymm12",
-
-            "vmaxps ymm12, ymm6, ymm7",
-            "vbroadcastss ymm13, dword ptr [{b} + 12]",
-            "vcmpps ymm12, ymm12, ymm13, 14",
-            "vorps ymm15, ymm15, ymm12",
-
-            "vmaxps ymm12, ymm8, ymm9",
-            "vbroadcastss ymm13, dword ptr [{b} + 16]",
-            "vcmpps ymm12, ymm12, ymm13, 14",
-            "vorps ymm15, ymm15, ymm12",
-
-            "vmaxps ymm12, ymm10, ymm11",
-            "vbroadcastss ymm13, dword ptr [{b} + 20]",
-            "vcmpps ymm12, ymm12, ymm13, 14",
-            "vorps ymm15, ymm15, ymm12",
-
-            "vmovmskps {hit:e}, ymm15",
-            "test {hit:e}, {hit:e}",
-            "jz 9f",
-
-            "mov {a0}, [{args} + 16]",
-            "vmovaps [{a0} + 0],   ymm0",
-            "vmovaps [{a0} + 32],  ymm1",
-            "vmovaps [{a0} + 64],  ymm2",
-            "vmovaps [{a0} + 96],  ymm3",
-            "vmovaps [{a0} + 128], ymm4",
-            "vmovaps [{a0} + 160], ymm5",
-            "vmovaps [{a0} + 192], ymm6",
-            "vmovaps [{a0} + 224], ymm7",
-            "vmovaps [{a0} + 256], ymm8",
-            "vmovaps [{a0} + 288], ymm9",
-            "vmovaps [{a0} + 320], ymm10",
-            "vmovaps [{a0} + 352], ymm11",
+            asm_ctc_cmp_row!(first, "ymm0", "ymm1", "0"),
+            asm_ctc_cmp_row!(or, "ymm2", "ymm3", "4"),
+            asm_ctc_cmp_row!(or, "ymm4", "ymm5", "8"),
+            asm_ctc_cmp_row!(or, "ymm6", "ymm7", "12"),
+            asm_ctc_cmp_row!(or, "ymm8", "ymm9", "16"),
+            asm_ctc_cmp_row!(or, "ymm10", "ymm11", "20"),
+            "vmovmskps {hit:e}, ymm15\ntest {hit:e}, {hit:e}\njz 9f\nmov {a0}, [{args} + 16]",
+            asm_ymm0_11!(store "{a0}"),
             "9:",
-
-            a0 = inout(reg) a_ptr => _,
-            b = inout(reg) b_ptr => _,
-            k = inout(reg) k => _,
-            lda = in(reg) lda_bytes,
-            args = in(reg) args_ptr,
-            lda2 = out(reg) _,
-            a3 = out(reg) _,
-            hit = out(reg) hit,
+            a0 = inout(reg) a_ptr => _, b = inout(reg) b_ptr => _, k = inout(reg) k => _,
+            lda = in(reg) lda_bytes, args = in(reg) args_ptr,
+            lda2 = out(reg) _, a3 = out(reg) _, hit = out(reg) hit,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
             out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
             out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
@@ -1746,10 +921,13 @@ unsafe fn ukernel_6x16_ctc_asm(
     hit != 0
 }
 
+/// 4x K-unrolled const-generic AVX2+FMA tail microkernel for `MR in 1..6` (`NVEC=2`, N16)
+/// and `MR in 1..4` (`NVEC=3`, N24). All `MR*NVEC <= 10` accumulators stay in YMM registers.
 #[cfg(target_arch = "x86_64")]
+#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn ukernel_mx16_avx2(
-    m: usize,
+#[allow(clippy::needless_range_loop)]
+unsafe fn ukernel_mx_avx2<const MR: usize, const NVEC: usize>(
     a_ptr: *const f32,
     lda: usize,
     b_ptr: *const f32,
@@ -1758,224 +936,81 @@ unsafe fn ukernel_mx16_avx2(
     accumulate: bool,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!((1..6).contains(&m));
-    let mut a0 = _mm256_setzero_ps();
-    let mut b0 = _mm256_setzero_ps();
-    let mut a1 = _mm256_setzero_ps();
-    let mut b1 = _mm256_setzero_ps();
-    let mut a2 = _mm256_setzero_ps();
-    let mut b2 = _mm256_setzero_ps();
-    let mut a3 = _mm256_setzero_ps();
-    let mut b3 = _mm256_setzero_ps();
-    let mut a4 = _mm256_setzero_ps();
-    let mut b4 = _mm256_setzero_ps();
+    let nr = NVEC * 8;
+    let mut acc = [[_mm256_setzero_ps(); NVEC]; MR];
     if accumulate {
-        unsafe {
-            a0 = _mm256_load_ps(c_ptr);
-            b0 = _mm256_load_ps(c_ptr.add(8));
-            if m > 1 { a1 = _mm256_load_ps(c_ptr.add(16)); b1 = _mm256_load_ps(c_ptr.add(24)); }
-            if m > 2 { a2 = _mm256_load_ps(c_ptr.add(32)); b2 = _mm256_load_ps(c_ptr.add(40)); }
-            if m > 3 { a3 = _mm256_load_ps(c_ptr.add(48)); b3 = _mm256_load_ps(c_ptr.add(56)); }
-            if m > 4 { a4 = _mm256_load_ps(c_ptr.add(64)); b4 = _mm256_load_ps(c_ptr.add(72)); }
+        for r in 0..MR {
+            for v in 0..NVEC {
+                acc[r][v] = unsafe { _mm256_load_ps(c_ptr.add(r * nr + v * 8)) };
+            }
         }
     }
-    match m {
-        1 => {
-            for kk in 0..k {
-                unsafe {
-                    let bp = b_ptr.add(kk * 16);
-                    let w0 = _mm256_load_ps(bp);
-                    let w1 = _mm256_load_ps(bp.add(8));
-                    let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                    a0 = _mm256_fmadd_ps(v0, w0, a0);
-                    b0 = _mm256_fmadd_ps(v0, w1, b0);
+    let a_rows: [*const f32; MR] = std::array::from_fn(|r| unsafe { a_ptr.add(r * lda) });
+    let mut kk = 0usize;
+    while kk + 4 <= k {
+        for u in 0..4 {
+            let bp = unsafe { b_ptr.add((kk + u) * nr) };
+            let bv: [__m256; NVEC] = std::array::from_fn(|v| unsafe { _mm256_load_ps(bp.add(v * 8)) });
+            for r in 0..MR {
+                let av = unsafe { _mm256_broadcast_ss(&*a_rows[r].add(kk + u)) };
+                for v in 0..NVEC {
+                    acc[r][v] = _mm256_fmadd_ps(av, bv[v], acc[r][v]);
                 }
             }
         }
-        2 => {
-            let p1 = unsafe { a_ptr.add(lda) };
-            for kk in 0..k {
-                unsafe {
-                    let bp = b_ptr.add(kk * 16);
-                    let w0 = _mm256_load_ps(bp);
-                    let w1 = _mm256_load_ps(bp.add(8));
-                    let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                    let v1 = _mm256_broadcast_ss(&*p1.add(kk));
-                    a0 = _mm256_fmadd_ps(v0, w0, a0);
-                    b0 = _mm256_fmadd_ps(v0, w1, b0);
-                    a1 = _mm256_fmadd_ps(v1, w0, a1);
-                    b1 = _mm256_fmadd_ps(v1, w1, b1);
-                }
-            }
-        }
-        3 => {
-            let p1 = unsafe { a_ptr.add(lda) };
-            let p2 = unsafe { a_ptr.add(2 * lda) };
-            for kk in 0..k {
-                unsafe {
-                    let bp = b_ptr.add(kk * 16);
-                    let w0 = _mm256_load_ps(bp);
-                    let w1 = _mm256_load_ps(bp.add(8));
-                    let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                    let v1 = _mm256_broadcast_ss(&*p1.add(kk));
-                    let v2 = _mm256_broadcast_ss(&*p2.add(kk));
-                    a0 = _mm256_fmadd_ps(v0, w0, a0);
-                    b0 = _mm256_fmadd_ps(v0, w1, b0);
-                    a1 = _mm256_fmadd_ps(v1, w0, a1);
-                    b1 = _mm256_fmadd_ps(v1, w1, b1);
-                    a2 = _mm256_fmadd_ps(v2, w0, a2);
-                    b2 = _mm256_fmadd_ps(v2, w1, b2);
-                }
-            }
-        }
-        4 => {
-            let p1 = unsafe { a_ptr.add(lda) };
-            let p2 = unsafe { a_ptr.add(2 * lda) };
-            let p3 = unsafe { a_ptr.add(3 * lda) };
-            for kk in 0..k {
-                unsafe {
-                    let bp = b_ptr.add(kk * 16);
-                    let w0 = _mm256_load_ps(bp);
-                    let w1 = _mm256_load_ps(bp.add(8));
-                    let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                    let v1 = _mm256_broadcast_ss(&*p1.add(kk));
-                    let v2 = _mm256_broadcast_ss(&*p2.add(kk));
-                    let v3 = _mm256_broadcast_ss(&*p3.add(kk));
-                    a0 = _mm256_fmadd_ps(v0, w0, a0);
-                    b0 = _mm256_fmadd_ps(v0, w1, b0);
-                    a1 = _mm256_fmadd_ps(v1, w0, a1);
-                    b1 = _mm256_fmadd_ps(v1, w1, b1);
-                    a2 = _mm256_fmadd_ps(v2, w0, a2);
-                    b2 = _mm256_fmadd_ps(v2, w1, b2);
-                    a3 = _mm256_fmadd_ps(v3, w0, a3);
-                    b3 = _mm256_fmadd_ps(v3, w1, b3);
-                }
-            }
-        }
-        _ => {
-            let p1 = unsafe { a_ptr.add(lda) };
-            let p2 = unsafe { a_ptr.add(2 * lda) };
-            let p3 = unsafe { a_ptr.add(3 * lda) };
-            let p4 = unsafe { a_ptr.add(4 * lda) };
-            for kk in 0..k {
-                unsafe {
-                    let bp = b_ptr.add(kk * 16);
-                    let w0 = _mm256_load_ps(bp);
-                    let w1 = _mm256_load_ps(bp.add(8));
-                    let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                    let v1 = _mm256_broadcast_ss(&*p1.add(kk));
-                    let v2 = _mm256_broadcast_ss(&*p2.add(kk));
-                    let v3 = _mm256_broadcast_ss(&*p3.add(kk));
-                    let v4 = _mm256_broadcast_ss(&*p4.add(kk));
-                    a0 = _mm256_fmadd_ps(v0, w0, a0);
-                    b0 = _mm256_fmadd_ps(v0, w1, b0);
-                    a1 = _mm256_fmadd_ps(v1, w0, a1);
-                    b1 = _mm256_fmadd_ps(v1, w1, b1);
-                    a2 = _mm256_fmadd_ps(v2, w0, a2);
-                    b2 = _mm256_fmadd_ps(v2, w1, b2);
-                    a3 = _mm256_fmadd_ps(v3, w0, a3);
-                    b3 = _mm256_fmadd_ps(v3, w1, b3);
-                    a4 = _mm256_fmadd_ps(v4, w0, a4);
-                    b4 = _mm256_fmadd_ps(v4, w1, b4);
-                }
-            }
-        }
+        kk += 4;
     }
-    unsafe {
-        _mm256_store_ps(c_ptr, a0);
-        _mm256_store_ps(c_ptr.add(8), b0);
-        if m > 1 { _mm256_store_ps(c_ptr.add(16), a1); _mm256_store_ps(c_ptr.add(24), b1); }
-        if m > 2 { _mm256_store_ps(c_ptr.add(32), a2); _mm256_store_ps(c_ptr.add(40), b2); }
-        if m > 3 { _mm256_store_ps(c_ptr.add(48), a3); _mm256_store_ps(c_ptr.add(56), b3); }
-        if m > 4 { _mm256_store_ps(c_ptr.add(64), a4); _mm256_store_ps(c_ptr.add(72), b4); }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ukernel_mx24_avx2(
-    m: usize,
-    a_ptr: *const f32,
-    lda: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: bool,
-) {
-    use std::arch::x86_64::*;
-    debug_assert!((1..4).contains(&m));
-    if m == 2 {
-        unsafe { ukernel_2x24_asm(a_ptr, lda * 4, b_ptr, k, c_ptr, usize::from(accumulate)) };
-        return;
-    }
-    let mut a0 = _mm256_setzero_ps();
-    let mut b0 = _mm256_setzero_ps();
-    let mut c0 = _mm256_setzero_ps();
-    let mut a1 = _mm256_setzero_ps();
-    let mut b1 = _mm256_setzero_ps();
-    let mut c1 = _mm256_setzero_ps();
-    let mut a2 = _mm256_setzero_ps();
-    let mut b2 = _mm256_setzero_ps();
-    let mut c2 = _mm256_setzero_ps();
-    if accumulate {
-        unsafe {
-            a0 = _mm256_load_ps(c_ptr);
-            b0 = _mm256_load_ps(c_ptr.add(8));
-            c0 = _mm256_load_ps(c_ptr.add(16));
-            if m > 1 { a1 = _mm256_load_ps(c_ptr.add(24)); b1 = _mm256_load_ps(c_ptr.add(32)); c1 = _mm256_load_ps(c_ptr.add(40)); }
-            if m > 2 { a2 = _mm256_load_ps(c_ptr.add(48)); b2 = _mm256_load_ps(c_ptr.add(56)); c2 = _mm256_load_ps(c_ptr.add(64)); }
-        }
-    }
-    if m == 1 {
-        for kk in 0..k {
-            unsafe {
-                let bp = b_ptr.add(kk * 24);
-                let w0 = _mm256_load_ps(bp);
-                let w1 = _mm256_load_ps(bp.add(8));
-                let w2 = _mm256_load_ps(bp.add(16));
-                let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                a0 = _mm256_fmadd_ps(v0, w0, a0);
-                b0 = _mm256_fmadd_ps(v0, w1, b0);
-                c0 = _mm256_fmadd_ps(v0, w2, c0);
+    while kk < k {
+        let bp = unsafe { b_ptr.add(kk * nr) };
+        let bv: [__m256; NVEC] = std::array::from_fn(|v| unsafe { _mm256_load_ps(bp.add(v * 8)) });
+        for r in 0..MR {
+            let av = unsafe { _mm256_broadcast_ss(&*a_rows[r].add(kk)) };
+            for v in 0..NVEC {
+                acc[r][v] = _mm256_fmadd_ps(av, bv[v], acc[r][v]);
             }
         }
-    } else {
-        let p1 = unsafe { a_ptr.add(lda) };
-        let p2 = unsafe { a_ptr.add(2 * lda) };
-        for kk in 0..k {
-            unsafe {
-                let bp = b_ptr.add(kk * 24);
-                let w0 = _mm256_load_ps(bp);
-                let w1 = _mm256_load_ps(bp.add(8));
-                let w2 = _mm256_load_ps(bp.add(16));
-                let v0 = _mm256_broadcast_ss(&*a_ptr.add(kk));
-                let v1 = _mm256_broadcast_ss(&*p1.add(kk));
-                let v2 = _mm256_broadcast_ss(&*p2.add(kk));
-                a0 = _mm256_fmadd_ps(v0, w0, a0);
-                b0 = _mm256_fmadd_ps(v0, w1, b0);
-                c0 = _mm256_fmadd_ps(v0, w2, c0);
-                a1 = _mm256_fmadd_ps(v1, w0, a1);
-                b1 = _mm256_fmadd_ps(v1, w1, b1);
-                c1 = _mm256_fmadd_ps(v1, w2, c1);
-                a2 = _mm256_fmadd_ps(v2, w0, a2);
-                b2 = _mm256_fmadd_ps(v2, w1, b2);
-                c2 = _mm256_fmadd_ps(v2, w2, c2);
-            }
-        }
+        kk += 1;
     }
-    unsafe {
-        _mm256_store_ps(c_ptr, a0);
-        _mm256_store_ps(c_ptr.add(8), b0);
-        _mm256_store_ps(c_ptr.add(16), c0);
-        if m > 1 { _mm256_store_ps(c_ptr.add(24), a1); _mm256_store_ps(c_ptr.add(32), b1); _mm256_store_ps(c_ptr.add(40), c1); }
-        if m > 2 { _mm256_store_ps(c_ptr.add(48), a2); _mm256_store_ps(c_ptr.add(56), b2); _mm256_store_ps(c_ptr.add(64), c2); }
+    for r in 0..MR {
+        for v in 0..NVEC {
+            unsafe { _mm256_store_ps(c_ptr.add(r * nr + v * 8), acc[r][v]) };
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn apply_act_avx2(v: std::arch::x86_64::__m256, act: Activation) -> std::arch::x86_64::__m256 {
+unsafe fn ukernel_mx_dispatch_avx2<const IS_N16: bool>(
+    rm: usize,
+    a_ptr: *const f32,
+    lda: usize,
+    b_ptr: *const f32,
+    k: usize,
+    c_ptr: *mut f32,
+    accumulate: bool,
+) {
+    if IS_N16 {
+        match rm {
+            1 => unsafe { ukernel_mx_avx2::<1, 2>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            2 => unsafe { ukernel_mx_avx2::<2, 2>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            3 => unsafe { ukernel_mx_avx2::<3, 2>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            4 => unsafe { ukernel_mx_avx2::<4, 2>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            _ => unsafe { ukernel_mx_avx2::<5, 2>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+        }
+    } else {
+        match rm {
+            1 => unsafe { ukernel_mx_avx2::<1, 3>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            2 => unsafe { ukernel_mx_avx2::<2, 3>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+            _ => unsafe { ukernel_mx_avx2::<3, 3>(a_ptr, lda, b_ptr, k, c_ptr, accumulate) },
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn apply_act_avx2(v: std::arch::x86_64::__m256, act: Activation) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     match act {
         Activation::None => v,
@@ -2003,135 +1038,10 @@ unsafe fn store_epilogue_avx2(
 ) {
     use std::arch::x86_64::*;
 
-    // Specialized zero-branch fast paths for the hottest PP-OCRv6 full-panel cases (n_len == 16 or 24):
-    if (n_len == 16 || n_len == 24) && epi.gap_acc.is_none() && epi.se_scale.is_none() {
-        let vecs = n_len / 8;
-        if let Some(bias) = epi.bias {
-            let bias_n0 = unsafe { bias.as_ptr().add(n0) };
-            let b0 = unsafe { _mm256_loadu_ps(bias_n0) };
-            let b1 = unsafe { _mm256_loadu_ps(bias_n0.add(8)) };
-            let b2 = if vecs == 3 { unsafe { _mm256_loadu_ps(bias_n0.add(16)) } } else { _mm256_setzero_ps() };
-            match (epi.residual, epi.act) {
-                (None, Activation::Gelu) => {
-                    if vecs == 2 && nr == 16 {
-                        let mut r = 0usize;
-                        while r + 2 <= m_len {
-                            unsafe {
-                                avx2_bias_gelu_2x16_store_asm(
-                                    tile.add(r * 16),
-                                    bias_n0,
-                                    out.add(r * ldc + n0),
-                                    out.add((r + 1) * ldc + n0),
-                                );
-                            }
-                            r += 2;
-                        }
-                        if r < m_len {
-                            let s = unsafe { tile.add(r * 16) };
-                            let d = unsafe { out.add(r * ldc + n0) };
-                            unsafe {
-                                _mm256_storeu_ps(d, avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s), b0)));
-                                _mm256_storeu_ps(d.add(8), avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s.add(8)), b1)));
-                            }
-                        }
-                    } else if vecs == 2 {
-                        for r in 0..m_len {
-                            let s = unsafe { tile.add(r * nr) };
-                            let d = unsafe { out.add(r * ldc + n0) };
-                            unsafe {
-                                _mm256_storeu_ps(d, avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s), b0)));
-                                _mm256_storeu_ps(d.add(8), avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s.add(8)), b1)));
-                            }
-                        }
-                    } else if m_len == 4 {
-                        debug_assert_eq!(nr, 24);
-                        unsafe {
-                            for r in 0..4 {
-                                let sr = tile.add(r * 24);
-                                _mm256_store_ps(sr, _mm256_add_ps(_mm256_load_ps(sr), b0));
-                                _mm256_store_ps(sr.add(8), _mm256_add_ps(_mm256_load_ps(sr.add(8)), b1));
-                                _mm256_store_ps(sr.add(16), _mm256_add_ps(_mm256_load_ps(sr.add(16)), b2));
-                            }
-                            avx2_gelu_32_inplace_asm(tile);
-                            avx2_gelu_32_inplace_asm(tile.add(32));
-                            avx2_gelu_32_inplace_asm(tile.add(64));
-                            for r in 0..4 {
-                                let sr = tile.add(r * 24);
-                                let dr = out.add(r * ldc + n0);
-                                _mm256_storeu_ps(dr, _mm256_load_ps(sr));
-                                _mm256_storeu_ps(dr.add(8), _mm256_load_ps(sr.add(8)));
-                                _mm256_storeu_ps(dr.add(16), _mm256_load_ps(sr.add(16)));
-                            }
-                        }
-                    } else {
-                        for r in 0..m_len {
-                            let s = unsafe { tile.add(r * nr) };
-                            let d = unsafe { out.add(r * ldc + n0) };
-                            unsafe {
-                                _mm256_storeu_ps(d, avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s), b0)));
-                                _mm256_storeu_ps(d.add(8), avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s.add(8)), b1)));
-                                _mm256_storeu_ps(d.add(16), avx2_gelu_ps(_mm256_add_ps(_mm256_load_ps(s.add(16)), b2)));
-                            }
-                        }
-                    }
-                    return;
-                }
-                (Some((rp_base, ldr)), Activation::None) => {
-                    for r in 0..m_len {
-                        let s = unsafe { tile.add(r * nr) };
-                        let d = unsafe { out.add(r * ldc + n0) };
-                        let rp = unsafe { rp_base.add(r * ldr + n0) };
-                        unsafe {
-                            _mm256_storeu_ps(d, _mm256_add_ps(_mm256_add_ps(_mm256_load_ps(s), b0), _mm256_loadu_ps(rp)));
-                            _mm256_storeu_ps(d.add(8), _mm256_add_ps(_mm256_add_ps(_mm256_load_ps(s.add(8)), b1), _mm256_loadu_ps(rp.add(8))));
-                            if vecs == 3 {
-                                _mm256_storeu_ps(d.add(16), _mm256_add_ps(_mm256_add_ps(_mm256_load_ps(s.add(16)), b2), _mm256_loadu_ps(rp.add(16))));
-                            }
-                        }
-                    }
-                    return;
-                }
-                (None, Activation::Relu) => {
-                    let z = _mm256_setzero_ps();
-                    for r in 0..m_len {
-                        let s = unsafe { tile.add(r * nr) };
-                        let d = unsafe { out.add(r * ldc + n0) };
-                        unsafe {
-                            _mm256_storeu_ps(d, _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(s), b0), z));
-                            _mm256_storeu_ps(d.add(8), _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(s.add(8)), b1), z));
-                            if vecs == 3 {
-                                _mm256_storeu_ps(d.add(16), _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(s.add(16)), b2), z));
-                            }
-                        }
-                    }
-                    return;
-                }
-                (None, Activation::None) => {
-                    for r in 0..m_len {
-                        let s = unsafe { tile.add(r * nr) };
-                        let d = unsafe { out.add(r * ldc + n0) };
-                        unsafe {
-                            _mm256_storeu_ps(d, _mm256_add_ps(_mm256_load_ps(s), b0));
-                            _mm256_storeu_ps(d.add(8), _mm256_add_ps(_mm256_load_ps(s.add(8)), b1));
-                            if vecs == 3 {
-                                _mm256_storeu_ps(d.add(16), _mm256_add_ps(_mm256_load_ps(s.add(16)), b2));
-                            }
-                        }
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
     let full_vecs = n_len / 8;
     let tail = n_len % 8;
-
     let mut b_vec = [_mm256_setzero_ps(); 3];
     let mut s_vec = [_mm256_set1_ps(1.0); 3];
-    let has_bias = epi.bias.is_some();
-    let has_se = epi.se_scale.is_some();
     if let Some(bias) = epi.bias {
         for (v, dst) in b_vec.iter_mut().enumerate().take(full_vecs) {
             *dst = unsafe { _mm256_loadu_ps(bias.as_ptr().add(n0 + v * 8)) };
@@ -2147,14 +1057,13 @@ unsafe fn store_epilogue_avx2(
         let src_row = unsafe { tile.add(r * nr) };
         let dst_row = unsafe { out.add(r * ldc + n0) };
         let res_row = epi.residual.map(|(p, ldr)| unsafe { p.add(r * ldr + n0) });
-
         for v in 0..full_vecs {
             let off = v * 8;
             let mut val = unsafe { _mm256_load_ps(src_row.add(off)) };
-            if has_bias {
+            if epi.bias.is_some() {
                 val = _mm256_add_ps(val, b_vec[v]);
             }
-            if has_se {
+            if epi.se_scale.is_some() {
                 val = _mm256_mul_ps(val, s_vec[v]);
             }
             if let Some(rp) = res_row {
@@ -2167,118 +1076,20 @@ unsafe fn store_epilogue_avx2(
             }
             unsafe { _mm256_storeu_ps(dst_row.add(off), val) };
         }
-
-        if tail > 0 {
-            let off = full_vecs * 8;
-            for l in 0..tail {
-                let col = n0 + off + l;
-                let mut val = unsafe { *src_row.add(off + l) };
-                if let Some(bias) = epi.bias {
-                    val += bias[col];
-                }
-                if let Some(se) = epi.se_scale {
-                    val *= se[col];
-                }
-                if let Some(rp) = res_row {
-                    val += unsafe { *rp.add(off + l) };
-                }
-                val = apply_act_scalar(val, epi.act);
-                if let Some(gp) = epi.gap_acc {
-                    unsafe { *gp.add(col) += val };
-                }
-                unsafe { *dst_row.add(off + l) = val };
-            }
+        let off = full_vecs * 8;
+        for l in 0..tail {
+            unsafe { store_scalar(*src_row.add(off + l), n0 + off + l, off + l, dst_row, res_row, epi) };
         }
     }
 }
 
-/// Dispatch helper for zero-branch `6x16` final-KC chunk (`LOAD_ACC = true`).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn dispatch_6x16_acc_avx2(
-    fast: FastEpi,
-    ap: *const f32,
-    lda_bytes: usize,
-    bp: *const f32,
-    kl: usize,
-    slot: *mut f32,
-    n0: usize,
-    c_r: *mut f32,
-    ldc: usize,
-    ldc_bytes: usize,
-    bias_ptr: *const f32,
-    epi_r: Epilogue<'_>,
-    gelu_scratch: *mut f32,
-) {
-    match fast {
-        FastEpi::Raw => unsafe { ukernel_6x16_raw_acc_asm(ap, lda_bytes, bp, kl, slot, c_r.add(n0), ldc_bytes) },
-        FastEpi::Bias => unsafe { ukernel_6x16_bias_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r.add(n0), ldc_bytes) },
-        FastEpi::BiasRelu => unsafe { ukernel_6x16_bias_relu_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r.add(n0), ldc_bytes) },
-        FastEpi::BiasRes => {
-            let (rp, ldr) = epi_r.residual.unwrap();
-            unsafe { ukernel_6x16_bias_res_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, rp.add(n0), ldr * 4, c_r.add(n0), ldc_bytes) };
-        }
-        FastEpi::Res => {
-            let (rp, ldr) = epi_r.residual.unwrap();
-            unsafe { ukernel_6x16_res_acc_asm(ap, lda_bytes, bp, kl, slot, rp.add(n0), ldr * 4, c_r.add(n0), ldc_bytes) };
-        }
-        FastEpi::BiasGelu => unsafe {
-            ukernel_6x16_bias_gelu_acc_store_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r.add(n0), ldc_bytes, gelu_scratch);
-        },
-        FastEpi::General => unsafe {
-            ukernel_6x16_asm(ap, lda_bytes, bp, kl, slot, 1);
-            store_epilogue_avx2(slot, 16, 6, n0, 16, c_r, ldc, epi_r);
-        },
-    }
-}
-
-/// Dispatch helper for zero-branch `4x24` final-KC chunk (`LOAD_ACC = true`).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn dispatch_4x24_acc_avx2(
-    fast: FastEpi,
-    ap: *const f32,
-    lda_bytes: usize,
-    bp: *const f32,
-    kl: usize,
-    slot: *mut f32,
-    n0: usize,
-    c_r: *mut f32,
-    ldc: usize,
-    ldc_bytes: usize,
-    bias_ptr: *const f32,
-    epi_r: Epilogue<'_>,
-) {
-    match fast {
-        FastEpi::Raw => unsafe { ukernel_4x24_raw_acc_asm(ap, lda_bytes, bp, kl, slot, c_r.add(n0), ldc_bytes) },
-        FastEpi::Bias => unsafe { ukernel_4x24_bias_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r.add(n0), ldc_bytes) },
-        FastEpi::BiasRelu => unsafe { ukernel_4x24_bias_relu_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r.add(n0), ldc_bytes) },
-        FastEpi::BiasRes => {
-            let (rp, ldr) = epi_r.residual.unwrap();
-            unsafe { ukernel_4x24_bias_res_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, rp.add(n0), ldr * 4, c_r.add(n0), ldc_bytes) };
-        }
-        FastEpi::Res => {
-            let (rp, ldr) = epi_r.residual.unwrap();
-            unsafe { ukernel_4x24_res_acc_asm(ap, lda_bytes, bp, kl, slot, rp.add(n0), ldr * 4, c_r.add(n0), ldc_bytes) };
-        }
-        FastEpi::BiasGelu | FastEpi::General => unsafe {
-            ukernel_4x24_asm(ap, lda_bytes, bp, kl, slot, 1);
-            store_epilogue_avx2(slot, 24, 4, n0, 24, c_r, ldc, epi_r);
-        },
-    }
-}
-
-/// Multi-KC L1d-blocked path for `PanelWidth::N16` when `k > KC_N16` (e.g., `PW2 K=768 / 1536`).
-/// Out-of-line so the common `k <= KC_N16` path allocates zero `AccStrip` stack probe!
+/// Multi-KC L1d-blocked path when `k > KC` (`PW2 K=768 / 1536`).
+/// Kept `#[inline(never)]` so the common `k <= KC` path avoids a `4.5 KB` `AccStrip` stack probe.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_tile_multikc_n16_avx2(
+unsafe fn gemm_packed_tile_multikc_avx2<const IS_N16: bool>(
     a: *const f32,
     lda: usize,
     b: &PackedB,
@@ -2287,15 +1098,14 @@ unsafe fn gemm_packed_tile_multikc_n16_avx2(
     m: usize,
     epi: Epilogue<'_>,
 ) {
+    let mr = if IS_N16 { 6 } else { 4 };
+    let nr = if IS_N16 { 16 } else { 24 };
+    let kc = if IS_N16 { KC_N16 } else { KC_N24 };
     let mut strip = std::mem::MaybeUninit::<AccStrip>::uninit();
     let strip_ptr = strip.as_mut_ptr() as *mut f32;
-    let mut gscratch = std::mem::MaybeUninit::<Gelu6x16Scratch>::uninit();
-    let gscratch_ptr = gscratch.as_mut_ptr() as *mut f32;
-    let k = b.k;
-    let n = b.n;
-    let n_panels = n.div_ceil(16);
-    let lda_bytes = lda * 4;
-    let ldc_bytes = ldc * 4;
+    let (k, n) = (b.k, b.n);
+    let n_panels = n.div_ceil(nr);
+    let (lda_bytes, ldc_bytes) = (lda * 4, ldc * 4);
     let fast_epi = classify_epi(&epi);
 
     let mut m0 = 0usize;
@@ -2306,46 +1116,41 @@ unsafe fn gemm_packed_tile_multikc_n16_avx2(
         let epi_blk = epi.offset_rows(m0);
 
         for pb in 0..n_panels {
-            let n0 = pb * 16;
-            let n_len = (n - n0).min(16);
-            let panel_fast = if n_len == 16 { fast_epi } else { FastEpi::General };
+            let n0 = pb * nr;
+            let n_len = (n - n0).min(nr);
+            let panel_fast = if n_len == nr { fast_epi } else { FastEpi::General };
             let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
             let mut kk = 0usize;
             while kk < k {
-                let kl = (k - kk).min(KC_N16);
+                let kl = (k - kk).min(kc);
                 let is_last = kk + kl == k;
                 let acc = usize::from(kk > 0);
                 let bp = b.panel_ptr(pb, kk);
                 let mut r = 0usize;
                 while r < m_blk {
-                    let rm = (m_blk - r).min(6);
+                    let rm = (m_blk - r).min(mr);
                     let ap = unsafe { a_blk.add(r * lda + kk) };
-                    let slot = unsafe { strip_ptr.add(r * 16) };
-                    if !is_last {
-                        if rm == 6 {
-                            unsafe { ukernel_6x16_asm(ap, lda_bytes, bp, kl, slot, acc) };
+                    let slot = unsafe { strip_ptr.add(r * nr) };
+                    if is_last && IS_N16 && rm == 6 && matches!(panel_fast, FastEpi::Bias | FastEpi::BiasRes) {
+                        let c_r = unsafe { c_blk.add(r * ldc + n0) };
+                        if panel_fast == FastEpi::Bias {
+                            unsafe { ukernel_6x16_bias_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, c_r, ldc_bytes) };
                         } else {
-                            unsafe { ukernel_mx16_avx2(rm, ap, lda, bp, kl, slot, acc != 0) };
+                            let (rp, ldr) = epi_blk.offset_rows(r).residual.unwrap();
+                            unsafe { ukernel_6x16_bias_res_acc_asm(ap, lda_bytes, bp, kl, slot, bias_ptr, rp.add(n0), ldr * 4, c_r, ldc_bytes) };
                         }
                     } else {
-                        let c_r = unsafe { c_blk.add(r * ldc) };
-                        let epi_r = epi_blk.offset_rows(r);
-                        if rm == 6 && panel_fast != FastEpi::General {
-                            unsafe {
-                                dispatch_6x16_acc_avx2(
-                                    panel_fast, ap, lda_bytes, bp, kl, slot, n0, c_r, ldc, ldc_bytes,
-                                    bias_ptr, epi_r, gscratch_ptr,
-                                );
+                        if rm == mr {
+                            if IS_N16 {
+                                unsafe { ukernel_6x16_asm(ap, lda_bytes, bp, kl, slot, acc) };
+                            } else {
+                                unsafe { ukernel_4x24_asm(ap, lda_bytes, bp, kl, slot, acc) };
                             }
                         } else {
-                            if rm == 6 {
-                                unsafe { ukernel_6x16_asm(ap, lda_bytes, bp, kl, slot, 1) };
-                            } else {
-                                unsafe { ukernel_mx16_avx2(rm, ap, lda, bp, kl, slot, true) };
-                            }
-                            unsafe {
-                                store_epilogue_avx2(slot, 16, rm, n0, n_len, c_r, ldc, epi_r);
-                            }
+                            unsafe { ukernel_mx_dispatch_avx2::<IS_N16>(rm, ap, lda, bp, kl, slot, acc != 0) };
+                        }
+                        if is_last {
+                            unsafe { store_epilogue_avx2(slot, nr, rm, n0, n_len, c_blk.add(r * ldc), ldc, epi_blk.offset_rows(r)) };
                         }
                     }
                     r += rm;
@@ -2357,12 +1162,10 @@ unsafe fn gemm_packed_tile_multikc_n16_avx2(
     }
 }
 
-/// Multi-KC L1d-blocked path for `PanelWidth::N24` when `k > KC_N24`.
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_packed_tile_multikc_n24_avx2(
+unsafe fn gemm_packed_tile_singlekc_avx2<const IS_N16: bool>(
     a: *const f32,
     lda: usize,
     b: &PackedB,
@@ -2371,68 +1174,89 @@ unsafe fn gemm_packed_tile_multikc_n24_avx2(
     m: usize,
     epi: Epilogue<'_>,
 ) {
-    let mut strip = std::mem::MaybeUninit::<AccStrip>::uninit();
-    let strip_ptr = strip.as_mut_ptr() as *mut f32;
-    let k = b.k;
-    let n = b.n;
-    let n_panels = n.div_ceil(24);
-    let lda_bytes = lda * 4;
-    let ldc_bytes = ldc * 4;
+    let mr = if IS_N16 { 6 } else { 4 };
+    let nr = if IS_N16 { 16 } else { 24 };
+    let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
+    let tile_ptr = tile.as_mut_ptr() as *mut f32;
+    let mut gscratch = std::mem::MaybeUninit::<Gelu6x16Scratch>::uninit();
+    let gscratch_ptr = gscratch.as_mut_ptr() as *mut f32;
+    let (k, n) = (b.k, b.n);
+    let n_panels = n.div_ceil(nr);
+    let (lda_bytes, ldc_bytes) = (lda * 4, ldc * 4);
     let fast_epi = classify_epi(&epi);
 
     let mut m0 = 0usize;
     while m0 < m {
-        let m_blk = (m - m0).min(48);
+        let m_blk = (m - m0).min(MC);
         let a_blk = unsafe { a.add(m0 * lda) };
         let c_blk = unsafe { c.add(m0 * ldc) };
         let epi_blk = epi.offset_rows(m0);
 
         for pb in 0..n_panels {
-            let n0 = pb * 24;
-            let n_len = (n - n0).min(24);
-            let panel_fast = if n_len == 24 { fast_epi } else { FastEpi::General };
+            let n0 = pb * nr;
+            let n_len = (n - n0).min(nr);
+            let bp = b.panel_ptr(pb, 0);
             let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
-            let mut kk = 0usize;
-            while kk < k {
-                let kl = (k - kk).min(KC_N24);
-                let is_last = kk + kl == k;
-                let acc = usize::from(kk > 0);
-                let bp = b.panel_ptr(pb, kk);
-                let mut r = 0usize;
-                while r < m_blk {
-                    let rm = (m_blk - r).min(4);
-                    let ap = unsafe { a_blk.add(r * lda + kk) };
-                    let slot = unsafe { strip_ptr.add(r * 24) };
-                    if !is_last {
-                        if rm == 4 {
-                            unsafe { ukernel_4x24_asm(ap, lda_bytes, bp, kl, slot, acc) };
-                        } else {
-                            unsafe { ukernel_mx24_avx2(rm, ap, lda, bp, kl, slot, acc != 0) };
-                        }
-                    } else {
-                        let c_r = unsafe { c_blk.add(r * ldc) };
-                        let epi_r = epi_blk.offset_rows(r);
-                        if rm == 4 && !matches!(panel_fast, FastEpi::General | FastEpi::BiasGelu) {
-                            unsafe {
-                                dispatch_4x24_acc_avx2(
-                                    panel_fast, ap, lda_bytes, bp, kl, slot, n0, c_r, ldc, ldc_bytes,
-                                    bias_ptr, epi_r,
-                                );
-                            }
-                        } else {
-                            if rm == 4 {
-                                unsafe { ukernel_4x24_asm(ap, lda_bytes, bp, kl, slot, 1) };
-                            } else {
-                                unsafe { ukernel_mx24_avx2(rm, ap, lda, bp, kl, slot, true) };
-                            }
-                            unsafe {
-                                store_epilogue_avx2(slot, 24, rm, n0, n_len, c_r, ldc, epi_r);
-                            }
-                        }
+            let panel_fast = if n_len == nr { fast_epi } else { FastEpi::General };
+            let mut r = 0usize;
+
+            macro_rules! tile_loop {
+                ($body:expr) => {
+                    while r + mr <= m_blk {
+                        let a_r = unsafe { a_blk.add(r * lda) };
+                        let c_r = unsafe { c_blk.add(r * ldc + n0) };
+                        let _ = (a_r, c_r);
+                        $body(a_r, c_r);
+                        r += mr;
                     }
-                    r += rm;
+                };
+            }
+
+            macro_rules! call_uk {
+                ($f16:ident, $f24:ident, $($arg:expr),+) => {
+                    if IS_N16 { $f16($($arg),+) } else { $f24($($arg),+) }
+                };
+            }
+
+            // Hoist epilogue switch OUTSIDE the `r += mr` hot loop -> zero branches per tile.
+            match panel_fast {
+                FastEpi::BiasGelu if IS_N16 => tile_loop!(|a_r, c_r| unsafe {
+                    ukernel_6x16_bias_gelu_store_asm(a_r, lda_bytes, bp, k, bias_ptr, c_r, ldc_bytes, gscratch_ptr);
+                }),
+                FastEpi::BiasRes => {
+                    let (rp_blk, ldr) = epi_blk.residual.unwrap();
+                    tile_loop!(|a_r, c_r| unsafe {
+                        let rp = rp_blk.add(r * ldr + n0);
+                        call_uk!(ukernel_6x16_bias_res_asm, ukernel_4x24_bias_res_asm, a_r, lda_bytes, bp, k, bias_ptr, rp, ldr * 4, c_r, ldc_bytes);
+                    });
                 }
-                kk += kl;
+                FastEpi::BiasRelu => tile_loop!(|a_r, c_r| unsafe {
+                    call_uk!(ukernel_6x16_bias_relu_asm, ukernel_4x24_bias_relu_asm, a_r, lda_bytes, bp, k, bias_ptr, c_r, ldc_bytes);
+                }),
+                FastEpi::Bias => tile_loop!(|a_r, c_r| unsafe {
+                    call_uk!(ukernel_6x16_bias_asm, ukernel_4x24_bias_asm, a_r, lda_bytes, bp, k, bias_ptr, c_r, ldc_bytes);
+                }),
+                FastEpi::Raw => tile_loop!(|a_r, c_r| unsafe {
+                    call_uk!(ukernel_6x16_raw_asm, ukernel_4x24_raw_asm, a_r, lda_bytes, bp, k, c_r, ldc_bytes);
+                }),
+                FastEpi::Res => {
+                    let (rp_blk, ldr) = epi_blk.residual.unwrap();
+                    tile_loop!(|a_r, c_r| unsafe {
+                        let rp = rp_blk.add(r * ldr + n0);
+                        call_uk!(ukernel_6x16_res_asm, ukernel_4x24_res_asm, a_r, lda_bytes, bp, k, rp, ldr * 4, c_r, ldc_bytes);
+                    });
+                }
+                FastEpi::BiasGelu | FastEpi::General => tile_loop!(|a_r, _| unsafe {
+                    call_uk!(ukernel_6x16_asm, ukernel_4x24_asm, a_r, lda_bytes, bp, k, tile_ptr, 0);
+                    store_epilogue_avx2(tile_ptr, nr, mr, n0, n_len, c_blk.add(r * ldc), ldc, epi_blk.offset_rows(r));
+                }),
+            }
+            if r < m_blk {
+                let rm = m_blk - r;
+                unsafe {
+                    ukernel_mx_dispatch_avx2::<IS_N16>(rm, a_blk.add(r * lda), lda, bp, k, tile_ptr, false);
+                    store_epilogue_avx2(tile_ptr, nr, rm, n0, n_len, c_blk.add(r * ldc), ldc, epi_blk.offset_rows(r));
+                }
             }
         }
         m0 += m_blk;
@@ -2451,244 +1275,93 @@ unsafe fn gemm_packed_tile_avx2(
     m: usize,
     epi: Epilogue<'_>,
 ) {
-    let k = b.k;
-    let n = b.n;
     match b.panel {
-        PanelWidth::N16 if k > KC_N16 => {
-            unsafe { gemm_packed_tile_multikc_n16_avx2(a, lda, b, c, ldc, m, epi) };
-            return;
-        }
-        PanelWidth::N24 if k > KC_N24 => {
-            unsafe { gemm_packed_tile_multikc_n24_avx2(a, lda, b, c, ldc, m, epi) };
-            return;
-        }
-        _ => {}
+        PanelWidth::N16 if b.k > KC_N16 => unsafe { gemm_packed_tile_multikc_avx2::<true>(a, lda, b, c, ldc, m, epi) },
+        PanelWidth::N24 if b.k > KC_N24 => unsafe { gemm_packed_tile_multikc_avx2::<false>(a, lda, b, c, ldc, m, epi) },
+        PanelWidth::N16 => unsafe { gemm_packed_tile_singlekc_avx2::<true>(a, lda, b, c, ldc, m, epi) },
+        PanelWidth::N24 => unsafe { gemm_packed_tile_singlekc_avx2::<false>(a, lda, b, c, ldc, m, epi) },
     }
+}
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_packed_multi_k_panel_avx2<const IS_N16: bool>(
+    slices: &[(*const f32, usize, usize)],
+    lda: usize,
+    b: &PackedB,
+    c: *mut f32,
+    ldc: usize,
+    m: usize,
+    epi: Epilogue<'_>,
+) {
+    let mr = if IS_N16 { 6 } else { 4 };
+    let nr = if IS_N16 { 16 } else { 24 };
     let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
     let tile_ptr = tile.as_mut_ptr() as *mut f32;
-    let mut gscratch = std::mem::MaybeUninit::<Gelu6x16Scratch>::uninit();
-    let gscratch_ptr = gscratch.as_mut_ptr() as *mut f32;
-    let lda_bytes = lda * 4;
-    let ldc_bytes = ldc * 4;
+    let n = b.n;
+    let (lda_bytes, ldc_bytes) = (lda * 4, ldc * 4);
     let fast_epi = classify_epi(&epi);
+    let use_multi_asm = slices.len() <= 4;
 
-    match b.panel {
-        PanelWidth::N16 => {
-            let n_panels = n.div_ceil(16);
-            let mut m0 = 0usize;
-            while m0 < m {
-                let m_blk = (m - m0).min(MC);
-                let a_blk = unsafe { a.add(m0 * lda) };
-                let c_blk = unsafe { c.add(m0 * ldc) };
-                let epi_blk = epi.offset_rows(m0);
-
-                for pb in 0..n_panels {
-                    let n0 = pb * 16;
-                    let n_len = (n - n0).min(16);
-                    let bp = b.panel_ptr(pb, 0);
-                    let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
-                    let panel_fast = if n_len == 16 { fast_epi } else { FastEpi::General };
-                    let mut r = 0usize;
-
-                    // Hoist epilogue switch OUTSIDE the `r += 6` hot loop -> ZERO branches per tile!
-                    match panel_fast {
-                        FastEpi::BiasGelu => {
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_bias_gelu_store_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        c_blk.add(r * ldc + n0), ldc_bytes, gscratch_ptr,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::BiasRes => {
-                            let (rp_blk, ldr) = epi_blk.residual.unwrap();
-                            let ldr_bytes = ldr * 4;
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_bias_res_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        rp_blk.add(r * ldr + n0), ldr_bytes,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::BiasRelu => {
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_bias_relu_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::Bias => {
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_bias_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::Raw => {
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_raw_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::Res => {
-                            let (rp_blk, ldr) = epi_blk.residual.unwrap();
-                            let ldr_bytes = ldr * 4;
-                            while r + 6 <= m_blk {
-                                unsafe {
-                                    ukernel_6x16_res_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k,
-                                        rp_blk.add(r * ldr + n0), ldr_bytes,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 6;
-                            }
-                        }
-                        FastEpi::General => {
-                            while r + 6 <= m_blk {
-                                let epi_r = epi_blk.offset_rows(r);
-                                unsafe {
-                                    ukernel_6x16_asm(a_blk.add(r * lda), lda_bytes, bp, k, tile_ptr, 0);
-                                    store_epilogue_avx2(tile_ptr, 16, 6, n0, n_len, c_blk.add(r * ldc), ldc, epi_r);
-                                }
-                                r += 6;
-                            }
-                        }
+    for pb in 0..n.div_ceil(nr) {
+        let n0 = pb * nr;
+        let n_len = (n - n0).min(nr);
+        let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
+        let panel_fast = if n_len == nr { fast_epi } else { FastEpi::General };
+        let mut r = 0usize;
+        while r < m {
+            let rm = (m - r).min(mr);
+            let c_r = unsafe { c.add(r * ldc) };
+            let epi_r = epi.offset_rows(r);
+            if rm == mr && use_multi_asm {
+                let mut msl = [MultiKSlice { a_ptr: std::ptr::null(), b_ptr: std::ptr::null(), k_len: 0 }; 4];
+                let mut ns = 0usize;
+                for &(a_base, k_off, k_len) in slices {
+                    if k_len > 0 {
+                        msl[ns] = MultiKSlice { a_ptr: unsafe { a_base.add(r * lda) }, b_ptr: b.panel_ptr(pb, k_off), k_len };
+                        ns += 1;
                     }
-                    if r < m_blk {
-                        let rm = m_blk - r;
-                        let epi_r = epi_blk.offset_rows(r);
-                        unsafe {
-                            ukernel_mx16_avx2(rm, a_blk.add(r * lda), lda, bp, k, tile_ptr, false);
-                            store_epilogue_avx2(tile_ptr, 16, rm, n0, n_len, c_blk.add(r * ldc), ldc, epi_r);
+                }
+                let out_r = unsafe { c_r.add(n0) };
+                macro_rules! call_mk {
+                    ($f16:ident, $f24:ident, $($arg:expr),+) => {
+                        if IS_N16 { $f16($($arg),+) } else { $f24($($arg),+) }
+                    };
+                }
+                unsafe {
+                    match panel_fast {
+                        FastEpi::BiasRelu => call_mk!(ukernel_6x16_multi_k_bias_relu_asm, ukernel_4x24_multi_k_bias_relu_asm, msl.as_ptr(), ns, lda_bytes, bias_ptr, out_r, ldc_bytes),
+                        FastEpi::Bias => call_mk!(ukernel_6x16_multi_k_bias_asm, ukernel_4x24_multi_k_bias_asm, msl.as_ptr(), ns, lda_bytes, bias_ptr, out_r, ldc_bytes),
+                        FastEpi::Raw => call_mk!(ukernel_6x16_multi_k_raw_asm, ukernel_4x24_multi_k_raw_asm, msl.as_ptr(), ns, lda_bytes, out_r, ldc_bytes),
+                        _ => {
+                            call_mk!(ukernel_6x16_multi_k_raw_asm, ukernel_4x24_multi_k_raw_asm, msl.as_ptr(), ns, lda_bytes, tile_ptr, nr * 4);
+                            store_epilogue_avx2(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r);
                         }
                     }
                 }
-                m0 += m_blk;
-            }
-        }
-        PanelWidth::N24 => {
-            let n_panels = n.div_ceil(24);
-            let mut m0 = 0usize;
-            while m0 < m {
-                let m_blk = (m - m0).min(MC);
-                let a_blk = unsafe { a.add(m0 * lda) };
-                let c_blk = unsafe { c.add(m0 * ldc) };
-                let epi_blk = epi.offset_rows(m0);
-
-                for pb in 0..n_panels {
-                    let n0 = pb * 24;
-                    let n_len = (n - n0).min(24);
-                    let bp = b.panel_ptr(pb, 0);
-                    let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
-                    let panel_fast = if n_len == 24 { fast_epi } else { FastEpi::General };
-                    let mut r = 0usize;
-
-                    match panel_fast {
-                        FastEpi::BiasRes => {
-                            let (rp_blk, ldr) = epi_blk.residual.unwrap();
-                            let ldr_bytes = ldr * 4;
-                            while r + 4 <= m_blk {
-                                unsafe {
-                                    ukernel_4x24_bias_res_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        rp_blk.add(r * ldr + n0), ldr_bytes,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 4;
-                            }
-                        }
-                        FastEpi::BiasRelu => {
-                            while r + 4 <= m_blk {
-                                unsafe {
-                                    ukernel_4x24_bias_relu_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 4;
-                            }
-                        }
-                        FastEpi::Bias => {
-                            while r + 4 <= m_blk {
-                                unsafe {
-                                    ukernel_4x24_bias_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k, bias_ptr,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 4;
-                            }
-                        }
-                        FastEpi::Raw => {
-                            while r + 4 <= m_blk {
-                                unsafe {
-                                    ukernel_4x24_raw_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 4;
-                            }
-                        }
-                        FastEpi::Res => {
-                            let (rp_blk, ldr) = epi_blk.residual.unwrap();
-                            let ldr_bytes = ldr * 4;
-                            while r + 4 <= m_blk {
-                                unsafe {
-                                    ukernel_4x24_res_asm(
-                                        a_blk.add(r * lda), lda_bytes, bp, k,
-                                        rp_blk.add(r * ldr + n0), ldr_bytes,
-                                        c_blk.add(r * ldc + n0), ldc_bytes,
-                                    );
-                                }
-                                r += 4;
-                            }
-                        }
-                        FastEpi::BiasGelu | FastEpi::General => {
-                            while r + 4 <= m_blk {
-                                let epi_r = epi_blk.offset_rows(r);
-                                unsafe {
-                                    ukernel_4x24_asm(a_blk.add(r * lda), lda_bytes, bp, k, tile_ptr, 0);
-                                    store_epilogue_avx2(tile_ptr, 24, 4, n0, n_len, c_blk.add(r * ldc), ldc, epi_r);
-                                }
-                                r += 4;
-                            }
-                        }
+            } else {
+                let mut first = true;
+                for &(a_base, k_off, k_len) in slices {
+                    if k_len == 0 {
+                        continue;
                     }
-                    if r < m_blk {
-                        let rm = m_blk - r;
-                        let epi_r = epi_blk.offset_rows(r);
-                        unsafe {
-                            ukernel_mx24_avx2(rm, a_blk.add(r * lda), lda, bp, k, tile_ptr, false);
-                            store_epilogue_avx2(tile_ptr, 24, rm, n0, n_len, c_blk.add(r * ldc), ldc, epi_r);
-                        }
+                    let a_r = unsafe { a_base.add(r * lda) };
+                    let bp = b.panel_ptr(pb, k_off);
+                    if rm == mr {
+                        if IS_N16 { unsafe { ukernel_6x16_asm(a_r, lda_bytes, bp, k_len, tile_ptr, usize::from(!first)) }; }
+                        else { unsafe { ukernel_4x24_asm(a_r, lda_bytes, bp, k_len, tile_ptr, usize::from(!first)) }; }
+                    } else {
+                        unsafe { ukernel_mx_dispatch_avx2::<IS_N16>(rm, a_r, lda, bp, k_len, tile_ptr, !first) };
                     }
+                    first = false;
                 }
-                m0 += m_blk;
+                if first {
+                    unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
+                }
+                unsafe { store_epilogue_avx2(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
             }
+            r += rm;
         }
     }
 }
@@ -2705,210 +1378,48 @@ unsafe fn gemm_packed_multi_k_avx2(
     m: usize,
     epi: Epilogue<'_>,
 ) {
-    let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
-    let tile_ptr = tile.as_mut_ptr() as *mut f32;
-    let n = b.n;
-    let lda_bytes = lda * 4;
-    let ldc_bytes = ldc * 4;
-    let fast_epi = classify_epi(&epi);
-    let use_multi_asm = slices.len() <= 4;
-
     match b.panel {
-        PanelWidth::N16 => {
-            let n_panels = n.div_ceil(16);
-            for pb in 0..n_panels {
-                let n0 = pb * 16;
-                let n_len = (n - n0).min(16);
-                let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
-                let panel_fast = if n_len == 16 { fast_epi } else { FastEpi::General };
-                let mut r = 0usize;
-                while r < m {
-                    let rm = (m - r).min(6);
-                    let c_r = unsafe { c.add(r * ldc) };
-                    let epi_r = epi.offset_rows(r);
-                    if rm == 6 && use_multi_asm {
-                        let mut msl = [MultiKSlice { a_ptr: std::ptr::null(), b_ptr: std::ptr::null(), k_len: 0 }; 4];
-                        let mut ns = 0usize;
-                        for &(a_base, k_off, k_len) in slices {
-                            if k_len > 0 {
-                                msl[ns] = MultiKSlice {
-                                    a_ptr: unsafe { a_base.add(r * lda) },
-                                    b_ptr: b.panel_ptr(pb, k_off),
-                                    k_len,
-                                };
-                                ns += 1;
-                            }
-                        }
-                        match panel_fast {
-                            FastEpi::BiasRelu => unsafe {
-                                ukernel_6x16_multi_k_bias_relu_asm(msl.as_ptr(), ns, lda_bytes, bias_ptr, c_r.add(n0), ldc_bytes);
-                            },
-                            FastEpi::Bias => unsafe {
-                                ukernel_6x16_multi_k_bias_asm(msl.as_ptr(), ns, lda_bytes, bias_ptr, c_r.add(n0), ldc_bytes);
-                            },
-                            FastEpi::Raw => unsafe {
-                                ukernel_6x16_multi_k_raw_asm(msl.as_ptr(), ns, lda_bytes, c_r.add(n0), ldc_bytes);
-                            },
-                            _ => unsafe {
-                                ukernel_6x16_multi_k_raw_asm(msl.as_ptr(), ns, lda_bytes, tile_ptr, 16 * 4);
-                                store_epilogue_avx2(tile_ptr, 16, rm, n0, n_len, c_r, ldc, epi_r);
-                            },
-                        }
-                    } else {
-                        let mut first = true;
-                        for &(a_base, k_off, k_len) in slices {
-                            if k_len == 0 {
-                                continue;
-                            }
-                            let a_r = unsafe { a_base.add(r * lda) };
-                            let bp = b.panel_ptr(pb, k_off);
-                            if rm == 6 {
-                                unsafe { ukernel_6x16_asm(a_r, lda_bytes, bp, k_len, tile_ptr, usize::from(!first)) };
-                            } else {
-                                unsafe { ukernel_mx16_avx2(rm, a_r, lda, bp, k_len, tile_ptr, !first) };
-                            }
-                            first = false;
-                        }
-                        if first {
-                            unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
-                        }
-                        unsafe {
-                            store_epilogue_avx2(tile_ptr, 16, rm, n0, n_len, c_r, ldc, epi_r);
-                        }
-                    }
-                    r += rm;
-                }
-            }
-        }
-        PanelWidth::N24 => {
-            let n_panels = n.div_ceil(24);
-            for pb in 0..n_panels {
-                let n0 = pb * 24;
-                let n_len = (n - n0).min(24);
-                let bias_ptr = epi.bias.map_or(std::ptr::null(), |bs| unsafe { bs.as_ptr().add(n0) });
-                let panel_fast = if n_len == 24 { fast_epi } else { FastEpi::General };
-                let mut r = 0usize;
-                while r < m {
-                    let rm = (m - r).min(4);
-                    let c_r = unsafe { c.add(r * ldc) };
-                    let epi_r = epi.offset_rows(r);
-                    if rm == 4 && use_multi_asm {
-                        let mut msl = [MultiKSlice { a_ptr: std::ptr::null(), b_ptr: std::ptr::null(), k_len: 0 }; 4];
-                        let mut ns = 0usize;
-                        for &(a_base, k_off, k_len) in slices {
-                            if k_len > 0 {
-                                msl[ns] = MultiKSlice {
-                                    a_ptr: unsafe { a_base.add(r * lda) },
-                                    b_ptr: b.panel_ptr(pb, k_off),
-                                    k_len,
-                                };
-                                ns += 1;
-                            }
-                        }
-                        match panel_fast {
-                            FastEpi::BiasRelu => unsafe {
-                                ukernel_4x24_multi_k_bias_relu_asm(msl.as_ptr(), ns, lda_bytes, bias_ptr, c_r.add(n0), ldc_bytes);
-                            },
-                            FastEpi::Bias => unsafe {
-                                ukernel_4x24_multi_k_bias_asm(msl.as_ptr(), ns, lda_bytes, bias_ptr, c_r.add(n0), ldc_bytes);
-                            },
-                            FastEpi::Raw => unsafe {
-                                ukernel_4x24_multi_k_raw_asm(msl.as_ptr(), ns, lda_bytes, c_r.add(n0), ldc_bytes);
-                            },
-                            _ => unsafe {
-                                ukernel_4x24_multi_k_raw_asm(msl.as_ptr(), ns, lda_bytes, tile_ptr, 24 * 4);
-                                store_epilogue_avx2(tile_ptr, 24, rm, n0, n_len, c_r, ldc, epi_r);
-                            },
-                        }
-                    } else {
-                        let mut first = true;
-                        for &(a_base, k_off, k_len) in slices {
-                            if k_len == 0 {
-                                continue;
-                            }
-                            let a_r = unsafe { a_base.add(r * lda) };
-                            let bp = b.panel_ptr(pb, k_off);
-                            if rm == 4 {
-                                unsafe { ukernel_4x24_asm(a_r, lda_bytes, bp, k_len, tile_ptr, usize::from(!first)) };
-                            } else {
-                                unsafe { ukernel_mx24_avx2(rm, a_r, lda, bp, k_len, tile_ptr, !first) };
-                            }
-                            first = false;
-                        }
-                        if first {
-                            unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
-                        }
-                        unsafe {
-                            store_epilogue_avx2(tile_ptr, 24, rm, n0, n_len, c_r, ldc, epi_r);
-                        }
-                    }
-                    r += rm;
-                }
-            }
-        }
+        PanelWidth::N16 => unsafe { gemm_packed_multi_k_panel_avx2::<true>(slices, lda, b, c, ldc, m, epi) },
+        PanelWidth::N24 => unsafe { gemm_packed_multi_k_panel_avx2::<false>(slices, lda, b, c, ldc, m, epi) },
     }
 }
 
-// ---------- Portable `aarch64` NEON GEMM Microkernels (`4x16` & `4x12` FMA) ----------
+// ---------- Unified 4-lane SIMD Backend (`aarch64` NEON + `wasm32` SIMD128) ----------
 
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_4x16_neon(
-    a_ptr: *const f32,
-    lda: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: bool,
-) {
-    use std::arch::aarch64::*;
-    let (mut c00, mut c01, mut c02, mut c03,
-         mut c10, mut c11, mut c12, mut c13,
-         mut c20, mut c21, mut c22, mut c23,
-         mut c30, mut c31, mut c32, mut c33) = if accumulate {
-        unsafe {
-            (
-                vld1q_f32(c_ptr), vld1q_f32(c_ptr.add(4)), vld1q_f32(c_ptr.add(8)), vld1q_f32(c_ptr.add(12)),
-                vld1q_f32(c_ptr.add(16)), vld1q_f32(c_ptr.add(20)), vld1q_f32(c_ptr.add(24)), vld1q_f32(c_ptr.add(28)),
-                vld1q_f32(c_ptr.add(32)), vld1q_f32(c_ptr.add(36)), vld1q_f32(c_ptr.add(40)), vld1q_f32(c_ptr.add(44)),
-                vld1q_f32(c_ptr.add(48)), vld1q_f32(c_ptr.add(52)), vld1q_f32(c_ptr.add(56)), vld1q_f32(c_ptr.add(60)),
-            )
-        }
-    } else {
-        let z = unsafe { vdupq_n_f32(0.0) };
-        (z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
-    };
-    let a1 = unsafe { a_ptr.add(lda) };
-    let a2 = unsafe { a_ptr.add(2 * lda) };
-    let a3 = unsafe { a_ptr.add(3 * lda) };
-    for kk in 0..k {
-        unsafe {
-            let bp = b_ptr.add(kk * 16);
-            let b0 = vld1q_f32(bp);
-            let b1 = vld1q_f32(bp.add(4));
-            let b2 = vld1q_f32(bp.add(8));
-            let b3 = vld1q_f32(bp.add(12));
-            let v0 = vdupq_n_f32(*a_ptr.add(kk));
-            let v1 = vdupq_n_f32(*a1.add(kk));
-            let v2 = vdupq_n_f32(*a2.add(kk));
-            let v3 = vdupq_n_f32(*a3.add(kk));
-            c00 = vfmaq_f32(c00, b0, v0); c01 = vfmaq_f32(c01, b1, v0); c02 = vfmaq_f32(c02, b2, v0); c03 = vfmaq_f32(c03, b3, v0);
-            c10 = vfmaq_f32(c10, b0, v1); c11 = vfmaq_f32(c11, b1, v1); c12 = vfmaq_f32(c12, b2, v1); c13 = vfmaq_f32(c13, b3, v1);
-            c20 = vfmaq_f32(c20, b0, v2); c21 = vfmaq_f32(c21, b1, v2); c22 = vfmaq_f32(c22, b2, v2); c23 = vfmaq_f32(c23, b3, v2);
-            c30 = vfmaq_f32(c30, b0, v3); c31 = vfmaq_f32(c31, b1, v3); c32 = vfmaq_f32(c32, b2, v3); c33 = vfmaq_f32(c33, b3, v3);
-        }
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+mod simd4 {
+    #[cfg(target_arch = "aarch64")]
+    mod arch {
+        use std::arch::aarch64::*;
+        pub type V4 = float32x4_t;
+        #[inline(always)] pub unsafe fn splat(x: f32) -> V4 { unsafe { vdupq_n_f32(x) } }
+        #[inline(always)] pub unsafe fn load(p: *const f32) -> V4 { unsafe { vld1q_f32(p) } }
+        #[inline(always)] pub unsafe fn store(p: *mut f32, v: V4) { unsafe { vst1q_f32(p, v) } }
+        #[inline(always)] pub unsafe fn add(a: V4, b: V4) -> V4 { unsafe { vaddq_f32(a, b) } }
+        #[inline(always)] pub unsafe fn mul(a: V4, b: V4) -> V4 { unsafe { vmulq_f32(a, b) } }
+        #[inline(always)] pub unsafe fn fma(acc: V4, b: V4, a: V4) -> V4 { unsafe { vfmaq_f32(acc, b, a) } }
+        #[inline(always)] pub unsafe fn max_zero(v: V4, zero: V4) -> V4 { unsafe { vmaxq_f32(v, zero) } }
     }
-    unsafe {
-        vst1q_f32(c_ptr, c00); vst1q_f32(c_ptr.add(4), c01); vst1q_f32(c_ptr.add(8), c02); vst1q_f32(c_ptr.add(12), c03);
-        vst1q_f32(c_ptr.add(16), c10); vst1q_f32(c_ptr.add(20), c11); vst1q_f32(c_ptr.add(24), c12); vst1q_f32(c_ptr.add(28), c13);
-        vst1q_f32(c_ptr.add(32), c20); vst1q_f32(c_ptr.add(36), c21); vst1q_f32(c_ptr.add(40), c22); vst1q_f32(c_ptr.add(44), c23);
-        vst1q_f32(c_ptr.add(48), c30); vst1q_f32(c_ptr.add(52), c31); vst1q_f32(c_ptr.add(56), c32); vst1q_f32(c_ptr.add(60), c33);
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    mod arch {
+        use core::arch::wasm32::*;
+        pub type V4 = v128;
+        #[inline(always)] pub unsafe fn splat(x: f32) -> V4 { f32x4_splat(x) }
+        #[inline(always)] pub unsafe fn load(p: *const f32) -> V4 { unsafe { v128_load(p as *const v128) } }
+        #[inline(always)] pub unsafe fn store(p: *mut f32, v: V4) { unsafe { v128_store(p as *mut v128, v) } }
+        #[inline(always)] pub unsafe fn add(a: V4, b: V4) -> V4 { f32x4_add(a, b) }
+        #[inline(always)] pub unsafe fn mul(a: V4, b: V4) -> V4 { f32x4_mul(a, b) }
+        #[inline(always)] pub unsafe fn fma(acc: V4, b: V4, a: V4) -> V4 { f32x4_add(acc, f32x4_mul(a, b)) }
+        #[inline(always)] pub unsafe fn max_zero(v: V4, zero: V4) -> V4 { f32x4_pmax(zero, v) }
     }
+
+    pub use arch::*;
 }
 
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_4x12_neon(
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+unsafe fn ukernel_4x_simd4<const NVEC: usize>(
     a_ptr: *const f32,
     lda: usize,
     b_ptr: *const f32,
@@ -2918,53 +1429,35 @@ unsafe fn ukernel_4x12_neon(
     c_stride: usize,
     accumulate: bool,
 ) {
-    use std::arch::aarch64::*;
-    let (mut c00, mut c01, mut c02,
-         mut c10, mut c11, mut c12,
-         mut c20, mut c21, mut c22,
-         mut c30, mut c31, mut c32) = if accumulate {
-        unsafe {
-            (
-                vld1q_f32(c_ptr), vld1q_f32(c_ptr.add(4)), vld1q_f32(c_ptr.add(8)),
-                vld1q_f32(c_ptr.add(c_stride)), vld1q_f32(c_ptr.add(c_stride + 4)), vld1q_f32(c_ptr.add(c_stride + 8)),
-                vld1q_f32(c_ptr.add(2 * c_stride)), vld1q_f32(c_ptr.add(2 * c_stride + 4)), vld1q_f32(c_ptr.add(2 * c_stride + 8)),
-                vld1q_f32(c_ptr.add(3 * c_stride)), vld1q_f32(c_ptr.add(3 * c_stride + 4)), vld1q_f32(c_ptr.add(3 * c_stride + 8)),
-            )
-        }
-    } else {
-        let z = unsafe { vdupq_n_f32(0.0) };
-        (z, z, z, z, z, z, z, z, z, z, z, z)
-    };
-    let a1 = unsafe { a_ptr.add(lda) };
-    let a2 = unsafe { a_ptr.add(2 * lda) };
-    let a3 = unsafe { a_ptr.add(3 * lda) };
-    for kk in 0..k {
-        unsafe {
-            let bp = b_ptr.add(kk * b_stride);
-            let b0 = vld1q_f32(bp);
-            let b1 = vld1q_f32(bp.add(4));
-            let b2 = vld1q_f32(bp.add(8));
-            let v0 = vdupq_n_f32(*a_ptr.add(kk));
-            let v1 = vdupq_n_f32(*a1.add(kk));
-            let v2 = vdupq_n_f32(*a2.add(kk));
-            let v3 = vdupq_n_f32(*a3.add(kk));
-            c00 = vfmaq_f32(c00, b0, v0); c01 = vfmaq_f32(c01, b1, v0); c02 = vfmaq_f32(c02, b2, v0);
-            c10 = vfmaq_f32(c10, b0, v1); c11 = vfmaq_f32(c11, b1, v1); c12 = vfmaq_f32(c12, b2, v1);
-            c20 = vfmaq_f32(c20, b0, v2); c21 = vfmaq_f32(c21, b1, v2); c22 = vfmaq_f32(c22, b2, v2);
-            c30 = vfmaq_f32(c30, b0, v3); c31 = vfmaq_f32(c31, b1, v3); c32 = vfmaq_f32(c32, b2, v3);
+    let mut acc = [[unsafe { simd4::splat(0.0) }; NVEC]; 4];
+    if accumulate {
+        for r in 0..4 {
+            for v in 0..NVEC {
+                acc[r][v] = unsafe { simd4::load(c_ptr.add(r * c_stride + v * 4)) };
+            }
         }
     }
-    unsafe {
-        vst1q_f32(c_ptr, c00); vst1q_f32(c_ptr.add(4), c01); vst1q_f32(c_ptr.add(8), c02);
-        vst1q_f32(c_ptr.add(c_stride), c10); vst1q_f32(c_ptr.add(c_stride + 4), c11); vst1q_f32(c_ptr.add(c_stride + 8), c12);
-        vst1q_f32(c_ptr.add(2 * c_stride), c20); vst1q_f32(c_ptr.add(2 * c_stride + 4), c21); vst1q_f32(c_ptr.add(2 * c_stride + 8), c22);
-        vst1q_f32(c_ptr.add(3 * c_stride), c30); vst1q_f32(c_ptr.add(3 * c_stride + 4), c31); vst1q_f32(c_ptr.add(3 * c_stride + 8), c32);
+    let a_rows: [*const f32; 4] = std::array::from_fn(|r| unsafe { a_ptr.add(r * lda) });
+    for kk in 0..k {
+        let bp = unsafe { b_ptr.add(kk * b_stride) };
+        let bv: [simd4::V4; NVEC] = std::array::from_fn(|v| unsafe { simd4::load(bp.add(v * 4)) });
+        for r in 0..4 {
+            let av = unsafe { simd4::splat(*a_rows[r].add(kk)) };
+            for v in 0..NVEC {
+                acc[r][v] = unsafe { simd4::fma(acc[r][v], bv[v], av) };
+            }
+        }
+    }
+    for r in 0..4 {
+        for v in 0..NVEC {
+            unsafe { simd4::store(c_ptr.add(r * c_stride + v * 4), acc[r][v]) };
+        }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_mx_neon(
+unsafe fn ukernel_mx_simd4(
     rm: usize,
     nr: usize,
     a_ptr: *const f32,
@@ -2974,216 +1467,32 @@ unsafe fn ukernel_mx_neon(
     c_ptr: *mut f32,
     accumulate: bool,
 ) {
-    use std::arch::aarch64::*;
-    let vecs = nr / 4; // 4 for N16, 6 for N24
-    for r in 0..rm {
-        let a_row = unsafe { a_ptr.add(r * lda) };
-        let c_row = unsafe { c_ptr.add(r * nr) };
-        let mut acc = [unsafe { vdupq_n_f32(0.0) }; 6];
-        if accumulate {
-            for (v, slot) in acc.iter_mut().enumerate().take(vecs) {
-                *slot = unsafe { vld1q_f32(c_row.add(v * 4)) };
-            }
-        }
-        for kk in 0..k {
-            unsafe {
-                let va = vdupq_n_f32(*a_row.add(kk));
-                let bp = b_ptr.add(kk * nr);
-                for (v, slot) in acc.iter_mut().enumerate().take(vecs) {
-                    *slot = vfmaq_f32(*slot, vld1q_f32(bp.add(v * 4)), va);
-                }
-            }
-        }
-        for (v, &val) in acc.iter().enumerate().take(vecs) {
-            unsafe { vst1q_f32(c_row.add(v * 4), val) };
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn store_epilogue_neon(
-    tile: *const f32,
-    nr: usize,
-    m_len: usize,
-    n0: usize,
-    n_len: usize,
-    out: *mut f32,
-    ldc: usize,
-    epi: Epilogue<'_>,
-) {
-    use std::arch::aarch64::*;
-    let full_vecs = if matches!(epi.act, Activation::None | Activation::Relu) { n_len / 4 } else { 0 };
-    let vec_cols = full_vecs * 4;
-    let zero = unsafe { vdupq_n_f32(0.0) };
-    let is_relu = epi.act == Activation::Relu;
-
-    for r in 0..m_len {
-        let src_row = unsafe { tile.add(r * nr) };
-        let dst_row = unsafe { out.add(r * ldc + n0) };
-        let res_row = epi.residual.map(|(p, ldr)| unsafe { p.add(r * ldr + n0) });
-        for v in 0..full_vecs {
-            let off = v * 4;
-            unsafe {
-                let mut val = vld1q_f32(src_row.add(off));
-                if let Some(bias) = epi.bias {
-                    val = vaddq_f32(val, vld1q_f32(bias.as_ptr().add(n0 + off)));
-                }
-                if let Some(se) = epi.se_scale {
-                    val = vmulq_f32(val, vld1q_f32(se.as_ptr().add(n0 + off)));
-                }
-                if let Some(rp) = res_row {
-                    val = vaddq_f32(val, vld1q_f32(rp.add(off)));
-                }
-                if is_relu {
-                    val = vmaxq_f32(val, zero);
-                }
-                if let Some(gp) = epi.gap_acc {
-                    let g = vld1q_f32(gp.add(n0 + off));
-                    vst1q_f32(gp.add(n0 + off), vaddq_f32(g, val));
-                }
-                vst1q_f32(dst_row.add(off), val);
-            }
-        }
-        for l in vec_cols..n_len {
-            unsafe { store_scalar(*src_row.add(l), n0 + l, l, dst_row, res_row, epi) };
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-use self::store_epilogue_neon as store_epilogue_simd;
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn ukernel_simd(
-    (rm, nr): (usize, usize),
-    a: *const f32,
-    lda: usize,
-    b: *const f32,
-    k: usize,
-    tile: *mut f32,
-    accumulate: bool,
-) {
-    if rm < 4 {
-        unsafe { ukernel_mx_neon(rm, nr, a, lda, b, k, tile, accumulate) };
-    } else if nr == 16 {
-        unsafe { ukernel_4x16_neon(a, lda, b, k, tile, accumulate) };
-    } else {
-        unsafe {
-            ukernel_4x12_neon(a, lda, b, 24, k, tile, 24, accumulate);
-            ukernel_4x12_neon(a, lda, b.add(12), 24, k, tile.add(12), 24, accumulate);
-        }
-    }
-}
-
-// ---------- Portable `wasm32` SIMD128 GEMM Microkernels (`4x8` `f32x4`) ----------
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_4x8_wasm(
-    a_ptr: *const f32,
-    lda: usize,
-    b_ptr: *const f32,
-    b_stride: usize,
-    k: usize,
-    c_ptr: *mut f32,
-    c_stride: usize,
-    accumulate: bool,
-) {
-    use core::arch::wasm32::*;
-    let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21, mut c30, mut c31) = if accumulate {
-        unsafe {
-            (
-                v128_load(c_ptr as *const v128),
-                v128_load(c_ptr.add(4) as *const v128),
-                v128_load(c_ptr.add(c_stride) as *const v128),
-                v128_load(c_ptr.add(c_stride + 4) as *const v128),
-                v128_load(c_ptr.add(2 * c_stride) as *const v128),
-                v128_load(c_ptr.add(2 * c_stride + 4) as *const v128),
-                v128_load(c_ptr.add(3 * c_stride) as *const v128),
-                v128_load(c_ptr.add(3 * c_stride + 4) as *const v128),
-            )
-        }
-    } else {
-        let z = f32x4_splat(0.0);
-        (z, z, z, z, z, z, z, z)
-    };
-    let a1 = unsafe { a_ptr.add(lda) };
-    let a2 = unsafe { a_ptr.add(2 * lda) };
-    let a3 = unsafe { a_ptr.add(3 * lda) };
-    for kk in 0..k {
-        unsafe {
-            let bp = b_ptr.add(kk * b_stride);
-            let b0 = v128_load(bp as *const v128);
-            let b1 = v128_load(bp.add(4) as *const v128);
-            let v0 = f32x4_splat(*a_ptr.add(kk));
-            let v1 = f32x4_splat(*a1.add(kk));
-            let v2 = f32x4_splat(*a2.add(kk));
-            let v3 = f32x4_splat(*a3.add(kk));
-            c00 = f32x4_add(c00, f32x4_mul(v0, b0));
-            c01 = f32x4_add(c01, f32x4_mul(v0, b1));
-            c10 = f32x4_add(c10, f32x4_mul(v1, b0));
-            c11 = f32x4_add(c11, f32x4_mul(v1, b1));
-            c20 = f32x4_add(c20, f32x4_mul(v2, b0));
-            c21 = f32x4_add(c21, f32x4_mul(v2, b1));
-            c30 = f32x4_add(c30, f32x4_mul(v3, b0));
-            c31 = f32x4_add(c31, f32x4_mul(v3, b1));
-        }
-    }
-    unsafe {
-        v128_store(c_ptr as *mut v128, c00);
-        v128_store(c_ptr.add(4) as *mut v128, c01);
-        v128_store(c_ptr.add(c_stride) as *mut v128, c10);
-        v128_store(c_ptr.add(c_stride + 4) as *mut v128, c11);
-        v128_store(c_ptr.add(2 * c_stride) as *mut v128, c20);
-        v128_store(c_ptr.add(2 * c_stride + 4) as *mut v128, c21);
-        v128_store(c_ptr.add(3 * c_stride) as *mut v128, c30);
-        v128_store(c_ptr.add(3 * c_stride + 4) as *mut v128, c31);
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ukernel_mx_wasm(
-    rm: usize,
-    nr: usize,
-    a_ptr: *const f32,
-    lda: usize,
-    b_ptr: *const f32,
-    k: usize,
-    c_ptr: *mut f32,
-    accumulate: bool,
-) {
-    use core::arch::wasm32::*;
     let vecs = nr / 4;
     for r in 0..rm {
         let a_row = unsafe { a_ptr.add(r * lda) };
         let c_row = unsafe { c_ptr.add(r * nr) };
-        let mut acc = [f32x4_splat(0.0); 6];
+        let mut acc = [unsafe { simd4::splat(0.0) }; 6];
         if accumulate {
             for (v, slot) in acc.iter_mut().enumerate().take(vecs) {
-                *slot = unsafe { v128_load(c_row.add(v * 4) as *const v128) };
+                *slot = unsafe { simd4::load(c_row.add(v * 4)) };
             }
         }
         for kk in 0..k {
-            unsafe {
-                let va = f32x4_splat(*a_row.add(kk));
-                let bp = b_ptr.add(kk * nr);
-                for (v, slot) in acc.iter_mut().enumerate().take(vecs) {
-                    *slot = f32x4_add(*slot, f32x4_mul(va, v128_load(bp.add(v * 4) as *const v128)));
-                }
+            let va = unsafe { simd4::splat(*a_row.add(kk)) };
+            let bp = unsafe { b_ptr.add(kk * nr) };
+            for (v, slot) in acc.iter_mut().enumerate().take(vecs) {
+                *slot = unsafe { simd4::fma(*slot, simd4::load(bp.add(v * 4)), va) };
             }
         }
         for (v, &val) in acc.iter().enumerate().take(vecs) {
-            unsafe { v128_store(c_row.add(v * 4) as *mut v128, val) };
+            unsafe { simd4::store(c_row.add(v * 4), val) };
         }
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn store_epilogue_wasm(
+unsafe fn store_epilogue_simd4(
     tile: *const f32,
     nr: usize,
     m_len: usize,
@@ -3193,12 +1502,9 @@ unsafe fn store_epilogue_wasm(
     ldc: usize,
     epi: Epilogue<'_>,
 ) {
-    use core::arch::wasm32::*;
     let full_vecs = if matches!(epi.act, Activation::None | Activation::Relu) { n_len / 4 } else { 0 };
-    let vec_cols = full_vecs * 4;
-    let zero = f32x4_splat(0.0);
+    let zero = unsafe { simd4::splat(0.0) };
     let is_relu = epi.act == Activation::Relu;
-
     for r in 0..m_len {
         let src_row = unsafe { tile.add(r * nr) };
         let dst_row = unsafe { out.add(r * ldc + n0) };
@@ -3206,36 +1512,33 @@ unsafe fn store_epilogue_wasm(
         for v in 0..full_vecs {
             let off = v * 4;
             unsafe {
-                let mut val = v128_load(src_row.add(off) as *const v128);
+                let mut val = simd4::load(src_row.add(off));
                 if let Some(bias) = epi.bias {
-                    val = f32x4_add(val, v128_load(bias.as_ptr().add(n0 + off) as *const v128));
+                    val = simd4::add(val, simd4::load(bias.as_ptr().add(n0 + off)));
                 }
                 if let Some(se) = epi.se_scale {
-                    val = f32x4_mul(val, v128_load(se.as_ptr().add(n0 + off) as *const v128));
+                    val = simd4::mul(val, simd4::load(se.as_ptr().add(n0 + off)));
                 }
                 if let Some(rp) = res_row {
-                    val = f32x4_add(val, v128_load(rp.add(off) as *const v128));
+                    val = simd4::add(val, simd4::load(rp.add(off)));
                 }
                 if is_relu {
-                    val = f32x4_pmax(zero, val);
+                    val = simd4::max_zero(val, zero);
                 }
                 if let Some(gp) = epi.gap_acc {
-                    let g = v128_load(gp.add(n0 + off) as *const v128);
-                    v128_store(gp.add(n0 + off) as *mut v128, f32x4_add(g, val));
+                    let g = simd4::load(gp.add(n0 + off));
+                    simd4::store(gp.add(n0 + off), simd4::add(g, val));
                 }
-                v128_store(dst_row.add(off) as *mut v128, val);
+                simd4::store(dst_row.add(off), val);
             }
         }
-        for l in vec_cols..n_len {
+        for l in full_vecs * 4..n_len {
             unsafe { store_scalar(*src_row.add(l), n0 + l, l, dst_row, res_row, epi) };
         }
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use self::store_epilogue_wasm as store_epilogue_simd;
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
 unsafe fn ukernel_simd(
     (rm, nr): (usize, usize),
@@ -3247,15 +1550,22 @@ unsafe fn ukernel_simd(
     accumulate: bool,
 ) {
     if rm < 4 {
-        unsafe { ukernel_mx_wasm(rm, nr, a, lda, b, k, tile, accumulate) };
+        unsafe { ukernel_mx_simd4(rm, nr, a, lda, b, k, tile, accumulate) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if nr == 16 {
+        unsafe { ukernel_4x_simd4::<4>(a, lda, b, 16, k, tile, 16, accumulate) };
     } else {
-        for col in (0..nr).step_by(8) {
-            unsafe { ukernel_4x8_wasm(a, lda, b.add(col), nr, k, tile.add(col), nr, accumulate) };
+        for col in [0, 12] {
+            unsafe { ukernel_4x_simd4::<3>(a, lda, b.add(col), 24, k, tile.add(col), 24, accumulate) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    for col in (0..nr).step_by(8) {
+        unsafe { ukernel_4x_simd4::<2>(a, lda, b.add(col), nr, k, tile.add(col), nr, accumulate) };
+    }
 }
-
-// ---------- Shared NEON and wasm SIMD128 panel traversal ----------
 
 #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::too_many_arguments)]
@@ -3268,30 +1578,11 @@ unsafe fn gemm_packed_tile_simd(
     m: usize,
     epi: Epilogue<'_>,
 ) {
-    let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
-    let tile_ptr = tile.as_mut_ptr() as *mut f32;
-    let nr = b.panel.nr();
-    let n_panels = b.n.div_ceil(nr);
     let mut m0 = 0usize;
     while m0 < m {
         let m_blk = (m - m0).min(MC);
-        let a_blk = unsafe { a.add(m0 * lda) };
-        let c_blk = unsafe { c.add(m0 * ldc) };
-        let epi_blk = epi.offset_rows(m0);
-        for pb in 0..n_panels {
-            let n0 = pb * nr;
-            let n_len = (b.n - n0).min(nr);
-            let bp = b.panel_ptr(pb, 0);
-            let mut r = 0usize;
-            while r < m_blk {
-                let rm = (m_blk - r).min(4);
-                let a_r = unsafe { a_blk.add(r * lda) };
-                let c_r = unsafe { c_blk.add(r * ldc) };
-                let epi_r = epi_blk.offset_rows(r);
-                unsafe { ukernel_simd((rm, nr), a_r, lda, bp, b.k, tile_ptr, false) };
-                unsafe { store_epilogue_simd(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
-                r += rm;
-            }
+        unsafe {
+            gemm_packed_multi_k_simd(&[(a.add(m0 * lda), 0, b.k)], lda, b, c.add(m0 * ldc), ldc, m_blk, epi.offset_rows(m0));
         }
         m0 += m_blk;
     }
@@ -3311,29 +1602,23 @@ unsafe fn gemm_packed_multi_k_simd(
     let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
     let tile_ptr = tile.as_mut_ptr() as *mut f32;
     let nr = b.panel.nr();
-    let n_panels = b.n.div_ceil(nr);
-    for pb in 0..n_panels {
+    for pb in 0..b.n.div_ceil(nr) {
         let n0 = pb * nr;
         let n_len = (b.n - n0).min(nr);
         let mut r = 0usize;
         while r < m {
             let rm = (m - r).min(4);
-            let c_r = unsafe { c.add(r * ldc) };
-            let epi_r = epi.offset_rows(r);
             let mut first = true;
             for &(a_base, k_off, k_len) in slices {
-                if k_len == 0 {
-                    continue;
+                if k_len > 0 {
+                    unsafe { ukernel_simd((rm, nr), a_base.add(r * lda), lda, b.panel_ptr(pb, k_off), k_len, tile_ptr, !first) };
+                    first = false;
                 }
-                let a_r = unsafe { a_base.add(r * lda) };
-                let bp = b.panel_ptr(pb, k_off);
-                unsafe { ukernel_simd((rm, nr), a_r, lda, bp, k_len, tile_ptr, !first) };
-                first = false;
             }
             if first {
                 unsafe { std::ptr::write_bytes(tile_ptr, 0, 96) };
             }
-            unsafe { store_epilogue_simd(tile_ptr, nr, rm, n0, n_len, c_r, ldc, epi_r) };
+            unsafe { store_epilogue_simd4(tile_ptr, nr, rm, n0, n_len, c.add(r * ldc), ldc, epi.offset_rows(r)) };
             r += rm;
         }
     }
@@ -3344,16 +1629,14 @@ unsafe fn gemm_packed_multi_k_simd(
 const MC_CTC_MAX: usize = 96;
 
 /// Compute greedy CTC `(class, prob)` across ALL timesteps of a page in ONE page-wide GEMM:
-/// - Processes up to `MC_CTC = 96` rows per parallel task (`5.3x` fewer `w_ctc` L3 reads!)
-/// - ZERO logit buffer allocation (`-10.8 MiB` RSS vs materialized logits!)
-/// - Fused inline ASM checks all 6 rows against `max_val[r] - 24.0` in registers, skipping `exp()`
-///   and memory stores on `>97%` of tiles while maintaining exact online `(max, argmax, sum_exp)`!
+/// processes up to `MC_CTC = 96` rows per parallel task with zero logit buffer allocation,
+/// skipping `exp()` and memory stores on `>97%` of tiles while maintaining exact online softmax.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ctc_argmax_cond_softmax(
     pool: &EnginePool,
-    hidden: &[f32],       // [total_t, K]
-    w_ctc: &PackedB,      // [N/16, K, 16] with N = C_dict
-    bias: &[f32],         // [C_dict]
+    hidden: &[f32],
+    w_ctc: &PackedB,
+    bias: &[f32],
     total_t: usize,
     is_line_start: &[bool],
     out_classes: &mut [u32],
@@ -3379,11 +1662,9 @@ pub(crate) fn ctc_argmax_cond_softmax(
         (total_t.div_ceil(nt).div_ceil(6) * 6).clamp(6, MC_CTC_MAX)
     };
 
-    let tiles = total_t.div_ceil(mc_ctc);
     let cls_addr = out_classes.as_mut_ptr() as usize;
     let prob_addr = out_probs.as_mut_ptr() as usize;
-
-    pool.par_for_with(scratch, tiles, |sc, ti| {
+    pool.par_for_with(scratch, total_t.div_ceil(mc_ctc), |sc, ti| {
         if cancel.is_cancelled() {
             return;
         }
@@ -3395,16 +1676,11 @@ pub(crate) fn ctc_argmax_cond_softmax(
 
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
-            unsafe {
-                ctc_tile_avx2(a_ptr, w_ctc, bias, rm, &is_line_start[m0..m0 + rm], cls_out, prob_out);
-            }
+            unsafe { ctc_tile_avx2(a_ptr, w_ctc, bias, rm, &is_line_start[m0..m0 + rm], cls_out, prob_out) };
             return;
         }
         sc.buf_a.ensure_len(c_dict);
-        let row_buf = sc.buf_a.as_mut_ptr();
-        unsafe {
-            ctc_tile_scalar(a_ptr, w_ctc, bias, rm, row_buf, &is_line_start[m0..m0 + rm], cls_out, prob_out);
-        }
+        unsafe { ctc_tile_scalar(a_ptr, w_ctc, bias, rm, sc.buf_a.as_mut_ptr(), &is_line_start[m0..m0 + rm], cls_out, prob_out) };
     });
 }
 
@@ -3420,46 +1696,36 @@ pub(crate) unsafe fn ctc_tile_scalar(
     cls_out: &mut [u32],
     prob_out: &mut [f32],
 ) {
-    let c_dict = w_ctc.n;
-    let k = w_ctc.k;
+    let (c_dict, k) = (w_ctc.n, w_ctc.k);
     for r in 0..rm {
         unsafe {
-            gemm_packed_tile_scalar(
-                a_ptr.add(r * k),
-                k,
-                w_ctc,
-                row_buf,
-                c_dict,
-                1,
-                Epilogue::bias_act(Some(bias), Activation::None),
-            );
+            gemm_packed_tile_scalar(a_ptr.add(r * k), k, w_ctc, row_buf, c_dict, 1, Epilogue::bias_act(Some(bias), Activation::None));
         }
         let row = unsafe { std::slice::from_raw_parts(row_buf, c_dict) };
-        let mut best_c = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
+        let (mut best_c, mut best_v) = (0usize, f32::NEG_INFINITY);
         for (i, &v) in row.iter().enumerate() {
             if v > best_v {
-                best_v = v;
-                best_c = i;
+                (best_v, best_c) = (v, i);
             }
         }
         cls_out[r] = best_c as u32;
-        if best_c != 0 && (r == 0 || is_line_start[r] || best_c as u32 != cls_out[r - 1]) {
-            let se = sum_exp_shifted(row, best_v);
-            prob_out[r] = 1.0 / se;
+        prob_out[r] = if best_c != 0 && (r == 0 || is_line_start[r] || best_c as u32 != cls_out[r - 1]) {
+            1.0 / sum_exp_shifted_scalar(row, best_v)
         } else {
-            prob_out[r] = 0.0;
-        }
+            0.0
+        };
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn ctc_update_rows_16_avx2(
     tile_ptr: *const f32,
     r_len: usize,
     n0: usize,
+    n_len: usize,
     max_vals: &mut [f32],
     thresh_vals: &mut [f32],
     argmax: &mut [u32],
@@ -3468,21 +1734,17 @@ unsafe fn ctc_update_rows_16_avx2(
     use std::arch::x86_64::*;
     for dr in 0..r_len {
         let src = unsafe { tile_ptr.add(dr * 16) };
-        let v0 = unsafe { _mm256_load_ps(src) };
-        let v1 = unsafe { _mm256_load_ps(src.add(8)) };
-        let m01 = _mm256_max_ps(v0, v1);
-        let gt = _mm256_movemask_ps(_mm256_cmp_ps(m01, _mm256_set1_ps(thresh_vals[dr]), _CMP_GT_OQ));
+        let (v0, v1) = unsafe { (_mm256_load_ps(src), _mm256_load_ps(src.add(8))) };
+        let gt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_max_ps(v0, v1), _mm256_set1_ps(thresh_vals[dr]), _CMP_GT_OQ));
         if gt == 0 {
             continue;
         }
         let old_max = max_vals[dr];
-        let mut new_max = old_max;
-        let mut new_arg = argmax[dr];
-        for l in 0..16 {
+        let (mut new_max, mut new_arg) = (old_max, argmax[dr]);
+        for l in 0..n_len {
             let val = unsafe { *src.add(l) };
             if val > new_max {
-                new_max = val;
-                new_arg = (n0 + l) as u32;
+                (new_max, new_arg) = (val, (n0 + l) as u32);
             }
         }
         if new_max > old_max {
@@ -3514,10 +1776,8 @@ unsafe fn ctc_tile_avx2(
 ) {
     use std::arch::x86_64::*;
     debug_assert!(rm <= MC_CTC_MAX);
-    let c_dict = w_ctc.n;
-    let k = w_ctc.k;
+    let (c_dict, k) = (w_ctc.n, w_ctc.k);
     let lda_bytes = k * 4;
-    let n_panels = c_dict.div_ceil(16);
     let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
     let tile_ptr = tile.as_mut_ptr() as *mut f32;
     let mut max_vals = [f32::NEG_INFINITY; MC_CTC_MAX];
@@ -3525,120 +1785,57 @@ unsafe fn ctc_tile_avx2(
     let mut argmax = [0u32; MC_CTC_MAX];
     let mut sum_exp = [0.0f32; MC_CTC_MAX];
 
-    for pb in 0..n_panels {
+    for pb in 0..c_dict.div_ceil(16) {
         let n0 = pb * 16;
         let n_len = (c_dict - n0).min(16);
         let bp = w_ctc.panel_ptr(pb, 0);
-        if n_len == 16 {
-            let bias_p = unsafe { bias.as_ptr().add(n0) };
-            let mut r = 0usize;
-            while r + 6 <= rm {
-                let a_r = unsafe { a_ptr.add(r * k) };
-                let args = CtcMicroArgs {
-                    bias: bias_p,
-                    thresh: unsafe { thresh_vals.as_ptr().add(r) },
-                    tile_out: tile_ptr,
-                };
-                if unsafe { ukernel_6x16_ctc_asm(a_r, lda_bytes, bp, k, &args) } {
-                    unsafe {
-                        ctc_update_rows_16_avx2(
-                            tile_ptr,
-                            6,
-                            n0,
-                            &mut max_vals[r..r + 6],
-                            &mut thresh_vals[r..r + 6],
-                            &mut argmax[r..r + 6],
-                            &mut sum_exp[r..r + 6],
-                        );
-                    }
-                }
-                r += 6;
-            }
-            if r < rm {
-                let r_len = rm - r;
-                let a_r = unsafe { a_ptr.add(r * k) };
-                let b0 = unsafe { _mm256_loadu_ps(bias_p) };
-                let b1 = unsafe { _mm256_loadu_ps(bias_p.add(8)) };
-                unsafe { ukernel_mx16_avx2(r_len, a_r, k, bp, k, tile_ptr, false) };
-                let mut any_hit = false;
-                for dr in 0..r_len {
-                    let src = unsafe { tile_ptr.add(dr * 16) };
-                    let v0 = _mm256_add_ps(unsafe { _mm256_load_ps(src) }, b0);
-                    let v1 = _mm256_add_ps(unsafe { _mm256_load_ps(src.add(8)) }, b1);
-                    unsafe {
-                        _mm256_store_ps(src, v0);
-                        _mm256_store_ps(src.add(8), v1);
-                    }
-                    let m01 = _mm256_max_ps(v0, v1);
-                    if _mm256_movemask_ps(_mm256_cmp_ps(m01, _mm256_set1_ps(thresh_vals[r + dr]), _CMP_GT_OQ)) != 0 {
-                        any_hit = true;
-                    }
-                }
-                if any_hit {
-                    unsafe {
-                        ctc_update_rows_16_avx2(
-                            tile_ptr,
-                            r_len,
-                            n0,
-                            &mut max_vals[r..r + r_len],
-                            &mut thresh_vals[r..r + r_len],
-                            &mut argmax[r..r + r_len],
-                            &mut sum_exp[r..r + r_len],
-                        );
-                    }
-                }
-            }
+        let mut padded_bias = [f32::NEG_INFINITY; 16];
+        let bias_p = if n_len == 16 {
+            unsafe { bias.as_ptr().add(n0) }
         } else {
-            let mut r = 0usize;
-            while r < rm {
-                let r_len = (rm - r).min(6);
-                let a_r = unsafe { a_ptr.add(r * k) };
-                if r_len == 6 {
-                    unsafe { ukernel_6x16_asm(a_r, lda_bytes, bp, k, tile_ptr, 0) };
-                } else {
-                    unsafe { ukernel_mx16_avx2(r_len, a_r, k, bp, k, tile_ptr, false) };
+            padded_bias[..n_len].copy_from_slice(&bias[n0..n0 + n_len]);
+            padded_bias.as_ptr()
+        };
+
+        let mut r = 0usize;
+        while r + 6 <= rm {
+            let args = CtcMicroArgs { bias: bias_p, thresh: unsafe { thresh_vals.as_ptr().add(r) }, tile_out: tile_ptr };
+            if unsafe { ukernel_6x16_ctc_asm(a_ptr.add(r * k), lda_bytes, bp, k, &args) } {
+                unsafe {
+                    ctc_update_rows_16_avx2(
+                        tile_ptr, 6, n0, n_len,
+                        &mut max_vals[r..r + 6], &mut thresh_vals[r..r + 6],
+                        &mut argmax[r..r + 6], &mut sum_exp[r..r + 6],
+                    );
                 }
-                for dr in 0..r_len {
-                    let rr = r + dr;
-                    let src = unsafe { tile_ptr.add(dr * 16) };
-                    let old_max = max_vals[rr];
-                    let mut new_max = old_max;
-                    let mut new_arg = argmax[rr];
-                    let mut vals = [0.0f32; 16];
-                    let mut any = false;
-                    let thr = thresh_vals[rr];
-                    for (l, dst_v) in vals.iter_mut().enumerate().take(n_len) {
-                        let val = unsafe { *src.add(l) } + bias[n0 + l];
-                        *dst_v = val;
-                        if val > thr {
-                            any = true;
-                        }
-                        if val > new_max {
-                            new_max = val;
-                            new_arg = (n0 + l) as u32;
-                        }
-                    }
-                    if any {
-                        if new_max > old_max {
-                            if sum_exp[rr] > 0.0 {
-                                sum_exp[rr] *= (old_max - new_max).exp();
-                            }
-                            max_vals[rr] = new_max;
-                            thresh_vals[rr] = new_max - 24.0;
-                            argmax[rr] = new_arg;
-                        }
-                        let mv = max_vals[rr];
-                        let mut se = sum_exp[rr];
-                        for &val in vals.iter().take(n_len) {
-                            let d = val - mv;
-                            if d > -24.0 {
-                                se += d.exp();
-                            }
-                        }
-                        sum_exp[rr] = se;
-                    }
+            }
+            r += 6;
+        }
+        if r < rm {
+            let r_len = rm - r;
+            let (b0, b1) = unsafe { (_mm256_loadu_ps(bias_p), _mm256_loadu_ps(bias_p.add(8))) };
+            unsafe { ukernel_mx_dispatch_avx2::<true>(r_len, a_ptr.add(r * k), k, bp, k, tile_ptr, false) };
+            let mut any_hit = false;
+            for dr in 0..r_len {
+                let src = unsafe { tile_ptr.add(dr * 16) };
+                let v0 = _mm256_add_ps(unsafe { _mm256_load_ps(src) }, b0);
+                let v1 = _mm256_add_ps(unsafe { _mm256_load_ps(src.add(8)) }, b1);
+                unsafe {
+                    _mm256_store_ps(src, v0);
+                    _mm256_store_ps(src.add(8), v1);
                 }
-                r += r_len;
+                if _mm256_movemask_ps(_mm256_cmp_ps(_mm256_max_ps(v0, v1), _mm256_set1_ps(thresh_vals[r + dr]), _CMP_GT_OQ)) != 0 {
+                    any_hit = true;
+                }
+            }
+            if any_hit {
+                unsafe {
+                    ctc_update_rows_16_avx2(
+                        tile_ptr, r_len, n0, n_len,
+                        &mut max_vals[r..r + r_len], &mut thresh_vals[r..r + r_len],
+                        &mut argmax[r..r + r_len], &mut sum_exp[r..r + r_len],
+                    );
+                }
             }
         }
     }
@@ -3646,10 +1843,10 @@ unsafe fn ctc_tile_avx2(
     for r in 0..rm {
         let c = argmax[r];
         cls_out[r] = c;
-        if c != 0 && (r == 0 || is_line_start[r] || c != argmax[r - 1]) {
-            prob_out[r] = 1.0 / sum_exp[r];
+        prob_out[r] = if c != 0 && (r == 0 || is_line_start[r] || c != argmax[r - 1]) {
+            1.0 / sum_exp[r]
         } else {
-            prob_out[r] = 0.0;
-        }
+            0.0
+        };
     }
 }

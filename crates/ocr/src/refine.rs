@@ -301,10 +301,10 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     sc.top_y.resize(cw, 0.0);
     sc.dx.resize(cw, 0.0);
     sc.dy.resize(cw, 0.0);
-    let inv_cw = 1.0 / cw as f32;
-    let inv_ch = 1.0 / ch as f32;
+    let cw_f = cw as f32;
+    let ch_f = ch as f32;
     for x in 0..cw {
-        let s = (x as f32 + 0.5) * inv_cw;
+        let s = (x as f32 + 0.5) / cw_f;
         let top = ext.0[0].lerp(ext.0[1], s);
         let bot = ext.0[3].lerp(ext.0[2], s);
         sc.top_x[x] = top.x;
@@ -330,41 +330,29 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     let mut h3 = [0u32; 256];
     let total = ((core1 - core0) * cw) as u32;
     for y in 0..ch {
-        let t = (y as f32 + 0.5) * inv_ch;
+        let t = (y as f32 + 0.5) / ch_f;
         let row = &mut sc.crop[y * cw..(y + 1) * cw];
-        let in_core = y >= core0 && y < core1;
         if interior {
             crate::simd_img::sample_gray_row_interior(
-                &gray.data,
-                gray.width as usize,
-                &sc.top_x,
-                &sc.top_y,
-                &sc.dx,
-                &sc.dy,
-                t,
-                row,
+                &gray.data, gray.width as usize, &sc.top_x, &sc.top_y, &sc.dx, &sc.dy, t, row,
             );
-            if in_core {
-                let (chunks, rem) = row.as_chunks::<4>();
-                for &[a, b, c, d] in chunks {
-                    h0[a as usize] += 1;
-                    h1[b as usize] += 1;
-                    h2[c as usize] += 1;
-                    h3[d as usize] += 1;
-                }
-                for &v in rem {
-                    h0[v as usize] += 1;
-                }
-            }
         } else {
             for (x, out) in row.iter_mut().enumerate().take(cw) {
                 let px = sc.top_x[x] + sc.dx[x] * t;
                 let py = sc.top_y[x] + sc.dy[x] * t;
-                let v = gray.sample(px, py).round().clamp(0.0, 255.0) as u8;
-                *out = v;
-                if in_core {
-                    h0[v as usize] += 1;
-                }
+                *out = gray.sample(px, py).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        if y >= core0 && y < core1 {
+            let (chunks, rem) = row.as_chunks::<4>();
+            for &[a, b, c, d] in chunks {
+                h0[a as usize] += 1;
+                h1[b as usize] += 1;
+                h2[c as usize] += 1;
+                h3[d as usize] += 1;
+            }
+            for &v in rem {
+                h0[v as usize] += 1;
             }
         }
     }

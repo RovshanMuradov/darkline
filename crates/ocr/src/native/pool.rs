@@ -66,12 +66,9 @@ impl AlignedBuf {
         let new_ptr = NonNull::new(raw).unwrap_or_else(|| alloc::handle_alloc_error(new_layout));
         if self.cap > 0 {
             if self.len > 0 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), new_ptr.as_ptr(), self.len);
-                }
+                unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), new_ptr.as_ptr(), self.len) };
             }
-            let old_layout = Self::layout_for(self.cap);
-            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, old_layout) };
+            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, Self::layout_for(self.cap)) };
         }
         self.ptr = new_ptr;
         self.cap = alloc_cap;
@@ -105,28 +102,19 @@ impl AlignedBuf {
 
     #[inline]
     pub fn as_slice(&self) -> &[f32] {
-        if self.len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-        }
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) } }
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
-        if self.len == 0 {
-            &mut []
-        } else {
-            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-        }
+        if self.len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) } }
     }
 }
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         if self.cap > 0 {
-            let layout = Self::layout_for(self.cap);
-            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout) };
+            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, Self::layout_for(self.cap)) };
         }
     }
 }
@@ -159,8 +147,7 @@ pub(crate) fn physical_cores() -> usize {
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 fn linux_physical_cores() -> Option<usize> {
     let mut cores = std::collections::HashSet::new();
-    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
-    for e in entries.flatten() {
+    for e in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         let name = e.file_name();
         let Some(s) = name.to_str() else { continue };
         if !s.starts_with("cpu") || !s[3..].bytes().all(|b| b.is_ascii_digit()) {
@@ -277,10 +264,7 @@ impl EnginePool {
         self.workers.len() + 1
     }
 
-    fn dispatch_locked<F>(&self, guard: std::sync::MutexGuard<'_, ()>, num_tasks: usize, f: F)
-    where
-        F: Fn(usize, usize) + Sync,
-    {
+    fn dispatch_locked<F: Fn(usize, usize) + Sync>(&self, guard: std::sync::MutexGuard<'_, ()>, num_tasks: usize, f: F) {
         // Each participant makes one final claim past the end, including on cancellation.
         if num_tasks > usize::MAX - self.num_threads() {
             drop(guard);
@@ -296,28 +280,24 @@ impl EnginePool {
             f(tid, task);
         }
 
-        let worker_count = self.workers.len();
         let job = Job {
             func: trampoline::<F>,
             data: (&f as *const F) as *const (),
             next_task: AtomicUsize::new(0),
             num_tasks,
-            active_workers: AtomicUsize::new(worker_count),
+            active_workers: AtomicUsize::new(self.workers.len()),
             panic: Mutex::new(None),
         };
 
         self.shared.job.store(std::ptr::from_ref(&job).cast_mut(), Ordering::Release);
         self.shared.epoch.fetch_add(1, Ordering::SeqCst);
-        // Lock-free Dekker fast path: skip mutex/futex completely when all workers are spinning!
+        // Lock-free Dekker fast path: skip mutex/futex completely when all workers are spinning.
         if self.shared.parked.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
 
-        // Calling thread acts as tid = 0.
         run_tasks(0, &job);
-
-        // Wait for all worker threads to exit this job before `job` / `f` drop.
         while job.active_workers.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
@@ -329,49 +309,35 @@ impl EnginePool {
         }
     }
 
-    /// Execute `f(tid, task_idx)` for `task_idx in 0..num_tasks` across the pool.
-    /// `tid` is guaranteed to be unique per concurrently running thread in `0..num_threads()`.
-    pub fn par_for<F>(&self, num_tasks: usize, f: F)
-    where
-        F: Fn(usize, usize) + Sync,
-    {
+    fn dispatch<F: Fn(usize, usize) + Sync>(&self, num_tasks: usize, blocking: bool, f: F) {
         if num_tasks == 0 {
             return;
         }
-        if self.num_threads() == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
-            for i in 0..num_tasks {
-                f(0, i);
+        if self.num_threads() > 1 && num_tasks > 1 && !IN_POOL.with(|c| c.get()) {
+            let guard = if blocking {
+                Some(self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                self.dispatch_lock.try_lock().ok()
+            };
+            if let Some(guard) = guard {
+                self.dispatch_locked(guard, num_tasks, f);
+                return;
             }
-            return;
         }
-        let guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.dispatch_locked(guard, num_tasks, f);
+        for i in 0..num_tasks {
+            f(0, i);
+        }
     }
 
-    /// Non-blocking parallel dispatch for lightweight pre/post work (`to_gray`, `marks`, `refine`):
-    /// uses the pool when idle, or falls back immediately to the calling thread when another worker
-    /// already owns the pool (preventing lock stalls under multi-worker concurrency).
-    pub fn try_par_for<F>(&self, num_tasks: usize, f: F)
-    where
-        F: Fn(usize, usize) + Sync,
-    {
-        if num_tasks == 0 {
-            return;
-        }
-        if self.num_threads() == 1 || num_tasks == 1 || IN_POOL.with(|c| c.get()) {
-            for i in 0..num_tasks {
-                f(0, i);
-            }
-            return;
-        }
-        match self.dispatch_lock.try_lock() {
-            Ok(guard) => self.dispatch_locked(guard, num_tasks, f),
-            Err(_) => {
-                for i in 0..num_tasks {
-                    f(0, i);
-                }
-            }
-        }
+    /// Execute `f(tid, task_idx)` for `task_idx in 0..num_tasks` across the pool.
+    /// `tid` is guaranteed to be unique per concurrently running thread in `0..num_threads()`.
+    pub fn par_for<F: Fn(usize, usize) + Sync>(&self, num_tasks: usize, f: F) {
+        self.dispatch(num_tasks, true, f);
+    }
+
+    /// Non-blocking parallel dispatch for lightweight pre/post work (`to_gray`, `marks`, `refine`).
+    pub fn try_par_for<F: Fn(usize, usize) + Sync>(&self, num_tasks: usize, f: F) {
+        self.dispatch(num_tasks, false, f);
     }
 }
 
@@ -467,10 +433,7 @@ impl EnginePool {
         1
     }
     #[inline]
-    pub fn par_for<F>(&self, num_tasks: usize, f: F)
-    where
-        F: Fn(usize, usize) + Sync,
-    {
+    pub fn par_for<F: Fn(usize, usize) + Sync>(&self, num_tasks: usize, f: F) {
         for i in 0..num_tasks {
             f(0, i);
         }
@@ -490,6 +453,33 @@ impl EnginePool {
     }
 }
 
+/// Dispatch `tasks` across `pool` when present, or sequentially on the calling thread (`tid = 0`).
+pub(crate) fn par_or_single(pool: Option<&EnginePool>, tasks: usize, f: impl Fn(usize, usize) + Sync) {
+    if let Some(p) = pool {
+        p.par_for(tasks, f);
+    } else {
+        for ti in 0..tasks {
+            f(0, ti);
+        }
+    }
+}
+
+/// Dispatch `tasks` with per-worker `ThreadScratch` across `pool`, or sequentially on `scratch[0]`.
+pub(crate) fn par_or_single_with(
+    pool: Option<&EnginePool>,
+    scratch: &mut [ThreadScratch],
+    tasks: usize,
+    f: impl Fn(&mut ThreadScratch, usize) + Sync,
+) {
+    if let Some(p) = pool {
+        p.par_for_with(scratch, tasks, f);
+    } else {
+        for ti in 0..tasks {
+            f(&mut scratch[0], ti);
+        }
+    }
+}
+
 // ---------- Reusable inference arenas ----------
 
 /// Per-thread scratch space for L2-resident tiled stem, FFN, DB head, and CTC execution.
@@ -505,10 +495,9 @@ pub(crate) struct ThreadScratch {
 
 impl ThreadScratch {
     pub fn trim(&mut self, max_cap: usize) {
-        self.buf_a.shrink_if_gt(max_cap);
-        self.buf_b.shrink_if_gt(max_cap);
-        self.buf_c.shrink_if_gt(max_cap);
-        self.buf_d.shrink_if_gt(max_cap);
+        for b in [&mut self.buf_a, &mut self.buf_b, &mut self.buf_c, &mut self.buf_d] {
+            b.shrink_if_gt(max_cap);
+        }
         if self.row_sum.capacity() > 8192 {
             self.row_sum = Vec::new();
         }
@@ -518,17 +507,14 @@ impl ThreadScratch {
 /// Reusable workspace for one detector invocation (1-slot Mutex on `PaddleEngine`).
 ///
 /// Lifetime-aliased buffers eliminate `rgb`, `pan5..pan2`, and `prob` allocations completely:
-/// - `p5..p3` hold backbone taps, then receive `pan5..pan3` once each level's lateral finishes
+/// - `p[3..1]` (`p5..p3`) hold backbone taps, then receive `pan5..pan3` once each lateral finishes
 /// - `a` holds ping-pong scratch, then receives `pan2`
-/// - `p2` holds Stage 0 tap, then receives final `prob[h * w]` from DB Head!
+/// - `p[0]` (`p2`) holds Stage 0 tap, then receives final `prob[h * w]` from DB Head.
 #[derive(Default)]
 pub(crate) struct DetArena {
     pub a: AlignedBuf,
     pub b: AlignedBuf,
-    pub p2: AlignedBuf,
-    pub p3: AlignedBuf,
-    pub p4: AlignedBuf,
-    pub p5: AlignedBuf,
+    pub p: [AlignedBuf; 4], // [p2, p3, p4, p5]
     pub scaled_lat: crate::native::gemm::PackedB,
     pub scaled_pw: crate::native::gemm::PackedB,
     pub active: Vec<u8>,
@@ -544,20 +530,15 @@ impl DetArena {
     }
 
     /// Release oversized capacities after abnormally large pages while keeping standard
-    /// `2048x1600` working buffers hot across consecutive pages (note: Stage 0 block 0 uses SE
-    /// so `arena.b` legitimately holds Stage 0 `mid` up to `44 MiB` — never thrash it!).
+    /// `2048x1600` working buffers hot across consecutive pages.
     pub fn trim_outliers(&mut self) {
         const MAX_SCRATCH_FLOATS: usize = 524_288; // 2 MiB per scratch buf
-        const MAX_STAGE0_FLOATS: usize = 11_000_000; // 44 MiB (fits 2048x1600=39.3 MiB, trims 2048x2048=50.3 MiB)
-        const MAX_STAGE1_FLOATS: usize = 5_500_000; // 22 MiB
-        const MAX_STAGE2_FLOATS: usize = 2_750_000; // 11 MiB
-        const MAX_STAGE3_FLOATS: usize = 1_375_000; // 5.5 MiB
-        self.a.shrink_if_gt(MAX_STAGE0_FLOATS);
-        self.b.shrink_if_gt(MAX_STAGE0_FLOATS);
-        self.p2.shrink_if_gt(MAX_STAGE0_FLOATS);
-        self.p3.shrink_if_gt(MAX_STAGE1_FLOATS);
-        self.p4.shrink_if_gt(MAX_STAGE2_FLOATS);
-        self.p5.shrink_if_gt(MAX_STAGE3_FLOATS);
+        const MAX_STAGE_FLOATS: [usize; 4] = [11_000_000, 5_500_000, 2_750_000, 1_375_000];
+        self.a.shrink_if_gt(MAX_STAGE_FLOATS[0]);
+        self.b.shrink_if_gt(MAX_STAGE_FLOATS[0]);
+        for (buf, max_f) in self.p.iter_mut().zip(MAX_STAGE_FLOATS) {
+            buf.shrink_if_gt(max_f);
+        }
         for s in &mut self.scratch {
             s.trim(MAX_SCRATCH_FLOATS);
         }
@@ -565,7 +546,6 @@ impl DetArena {
 }
 
 /// Per-thread reusable 3-buffer line workspace for recognition backbone + neck execution.
-/// Eliminates separate `inp/d/e` buffers by reusing dead buffers across crop -> stem -> backbone -> neck.
 #[derive(Default)]
 pub(crate) struct LineBufs {
     pub a: AlignedBuf,
@@ -575,9 +555,9 @@ pub(crate) struct LineBufs {
 
 impl LineBufs {
     pub fn trim_outliers(&mut self, max_floats: usize) {
-        self.a.shrink_if_gt(max_floats);
-        self.b.shrink_if_gt(max_floats);
-        self.c.shrink_if_gt(max_floats);
+        for b in [&mut self.a, &mut self.b, &mut self.c] {
+            b.shrink_if_gt(max_floats);
+        }
     }
 }
 
