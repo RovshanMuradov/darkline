@@ -5,8 +5,9 @@
 //! (`PaddlePaddle/<model>_onnx`, Apache-2.0). A model directory holds
 //! `inference.onnx` and `inference.yml` (thresholds and the character list).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,23 +19,26 @@ use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
-use rten::{Model, ModelOptions, NodeId, RunOptions};
-#[cfg(not(target_arch = "wasm32"))]
-use rten::ThreadPool;
+use rten::{Model, ModelOptions, NodeId, RunOptions, ThreadPool};
 use rten_gemm::{BiasVector, GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions, PackedBMatrix};
 use rten_onnx::onnx;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView};
 
 use crate::engine::{Engine, RawLine, RawWord};
-use crate::image::PixelRect;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::types::Rect;
+use crate::image::{PixelRect, opaque_rgb};
 use crate::types::{is_cjk, Point, Quad};
 use crate::{CancelToken, ImageRef, OcrError, OcrOptions, OwnedImage, Quality};
 
 fn model_err(e: impl std::fmt::Display) -> OcrError {
     OcrError::Model(e.to_string())
+}
+
+fn run_pool(run: &Option<RunOptions>) -> &ThreadPool {
+    match run.as_ref().and_then(|r| r.thread_pool.as_deref()) {
+        Some(pool) => pool,
+        None => rten::thread_pool(),
+    }
 }
 
 // ---------- inference.yml (only the parts we need) ----------
@@ -123,8 +127,6 @@ struct CtcHead {
     /// True when `hidden_id` outputs `[B, K, T]` (stepping back over a `[0, 2, 1]` Transpose
     /// that rten's `TransposeFusion` fuses into the terminal MatMul).
     transposed: bool,
-    in_dim: usize,
-    num_classes: usize,
     packed_w: PackedBMatrix<f32>,
     bias: Option<Vec<f32>>,
 }
@@ -132,22 +134,12 @@ struct CtcHead {
 struct CtcHeadSpec {
     hidden_name: String,
     transposed: bool,
-    in_dim: usize,
-    num_classes: usize,
-    weight: Vec<f32>,
+    weight: NdTensor<f32, 2>,
     bias: Option<Vec<f32>>,
 }
 
-fn onnx_attr_i(node: &onnx::NodeProto, name: &str) -> Option<i64> {
-    node.attribute.iter().find(|a| a.name.as_deref() == Some(name)).and_then(|a| a.i)
-}
-
-fn onnx_attr_f(node: &onnx::NodeProto, name: &str) -> Option<f32> {
-    node.attribute.iter().find(|a| a.name.as_deref() == Some(name)).and_then(|a| a.f)
-}
-
-fn onnx_attr_ints<'a>(node: &'a onnx::NodeProto, name: &str) -> Option<&'a [i64]> {
-    node.attribute.iter().find(|a| a.name.as_deref() == Some(name)).map(|a| a.ints.as_slice())
+fn attribute<'a>(node: &'a onnx::NodeProto, name: &str) -> Option<&'a onnx::AttributeProto> {
+    node.attribute.iter().find(|a| a.name.as_deref() == Some(name))
 }
 
 fn onnx_tensor_f32(t: &onnx::TensorProto) -> Option<Vec<f32>> {
@@ -168,12 +160,13 @@ fn onnx_tensor_f32(t: &onnx::TensorProto) -> Option<Vec<f32>> {
     Some(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
 }
 
-fn is_1d_bias_dims(dims: &[i64], expected: usize) -> bool {
-    let squeezed: Vec<i64> = dims.iter().copied().filter(|&d| d != 1).collect();
-    squeezed.len() == 1 && squeezed[0] == expected as i64
+fn is_class_bias(dims: &[i64], expected: usize) -> bool {
+    // Broadcasting aligns on the right. [C, 1] biases timesteps, and [1, 1, C]
+    // can promote a rank-two projection to rank three. Leave both to the model.
+    matches!(dims, [c] | [1, c] if *c == expected as i64)
 }
 
-/// Inspect the ONNX recognition graph tail for `(Transpose?) -> MatMul/Gemm -> (Add?) -> Softmax`
+/// Inspect the ONNX recognition graph tail for `(Transpose?) -> MatMul -> (Add?) -> Softmax`
 /// and extract the hidden node name, weight `[K, C]` and optional bias `[C]`.
 /// Returns `None` if the model uses a non-standard head, triggering automatic fallback.
 fn extract_ctc_head_spec(onnx_bytes: &[u8], expected_classes: usize) -> Option<CtcHeadSpec> {
@@ -190,26 +183,14 @@ fn extract_ctc_head_spec(onnx_bytes: &[u8], expected_classes: usize) -> Option<C
         .and_then(|o| o.version)
         .unwrap_or(0);
 
-    let mut producer: HashMap<&str, &onnx::NodeProto> = HashMap::with_capacity(graph.node.len());
-    for node in &graph.node {
-        for o in &node.output {
-            if !o.is_empty() {
-                producer.insert(o.as_str(), node);
-            }
-        }
-    }
-    let mut initializers: HashMap<&str, &onnx::TensorProto> = HashMap::with_capacity(graph.initializer.len());
-    for init in &graph.initializer {
-        if let Some(name) = init.name.as_deref()
-            && !name.is_empty()
-        {
-            initializers.insert(name, init);
-        }
+    // ONNX nodes are topologically ordered. Only a few lookups at the tail are needed.
+    fn producer<'a>(graph: &'a onnx::GraphProto, name: &str) -> Option<&'a onnx::NodeProto> {
+        graph.node.iter().rev().find(|node| node.output.iter().any(|out| out == name))
     }
 
-    fn skip_identity<'a>(producer: &HashMap<&'a str, &'a onnx::NodeProto>, mut name: &'a str) -> &'a str {
+    fn skip_identity<'a>(graph: &'a onnx::GraphProto, mut name: &'a str) -> &'a str {
         for _ in 0..8 {
-            match producer.get(name) {
+            match producer(graph, name) {
                 Some(n) if n.op_type.as_deref() == Some("Identity") && n.input.len() == 1 => {
                     name = n.input[0].as_str();
                 }
@@ -219,111 +200,53 @@ fn extract_ctc_head_spec(onnx_bytes: &[u8], expected_classes: usize) -> Option<C
         name
     }
 
-    let sm_node = *producer.get(skip_identity(&producer, out_name))?;
+    let initializer = |name: &str| graph.initializer.iter().rev().find(|t| t.name.as_deref() == Some(name));
+    let sm_node = producer(graph, skip_identity(graph, out_name))?;
     if sm_node.op_type.as_deref() != Some("Softmax") || sm_node.input.len() != 1 {
         return None;
     }
-    let axis = onnx_attr_i(sm_node, "axis").unwrap_or(if opset >= 13 { -1 } else { 1 });
+    let axis = attribute(sm_node, "axis").and_then(|a| a.i).unwrap_or(if opset >= 13 { -1 } else { 1 });
     if axis != 2 && axis != -1 {
         return None;
     }
 
-    let mut cur = skip_identity(&producer, sm_node.input[0].as_str());
-    let mut bias: Option<Vec<f32>> = None;
-
-    if let Some(&add_node) = producer.get(cur)
-        && add_node.op_type.as_deref() == Some("Add")
-        && add_node.input.len() == 2
-    {
-        let a = add_node.input[0].as_str();
-        let b = add_node.input[1].as_str();
-        if let Some(&bt) = initializers.get(b)
-            && is_1d_bias_dims(&bt.dims, expected_classes)
-        {
-            bias = Some(onnx_tensor_f32(bt)?);
-            cur = skip_identity(&producer, a);
-        } else if let Some(&bt) = initializers.get(a)
-            && is_1d_bias_dims(&bt.dims, expected_classes)
-        {
-            bias = Some(onnx_tensor_f32(bt)?);
-            cur = skip_identity(&producer, b);
-        }
-    }
-
-    let proj_node = *producer.get(cur)?;
-    let (lhs_name, in_dim, weight) = match proj_node.op_type.as_deref()? {
-        "MatMul" if proj_node.input.len() == 2 => {
-            let wt = *initializers.get(proj_node.input[1].as_str())?;
-            if wt.dims.len() != 2 || wt.dims[1] != expected_classes as i64 || wt.dims[0] <= 0 {
-                return None;
-            }
-            let k = wt.dims[0] as usize;
-            let w = onnx_tensor_f32(wt)?;
-            (skip_identity(&producer, proj_node.input[0].as_str()), k, w)
-        }
-        "Gemm" if proj_node.input.len() >= 2 => {
-            if onnx_attr_i(proj_node, "transA").unwrap_or(0) != 0 {
-                return None;
-            }
-            if (onnx_attr_f(proj_node, "alpha").unwrap_or(1.0) - 1.0).abs() > 1e-6 {
-                return None;
-            }
-            if (onnx_attr_f(proj_node, "beta").unwrap_or(1.0) - 1.0).abs() > 1e-6 {
-                return None;
-            }
-            let trans_b = onnx_attr_i(proj_node, "transB").unwrap_or(0) != 0;
-            let wt = *initializers.get(proj_node.input[1].as_str())?;
-            if wt.dims.len() != 2 {
-                return None;
-            }
-            if bias.is_none()
-                && let Some(c_name) = proj_node.input.get(2)
-                && !c_name.is_empty()
-            {
-                let bt = *initializers.get(c_name.as_str())?;
-                if !is_1d_bias_dims(&bt.dims, expected_classes) {
-                    return None;
-                }
-                bias = Some(onnx_tensor_f32(bt)?);
-            }
-            let raw_w = onnx_tensor_f32(wt)?;
-            let (k, w) = if trans_b {
-                if wt.dims[0] != expected_classes as i64 || wt.dims[1] <= 0 {
-                    return None;
-                }
-                let k = wt.dims[1] as usize;
-                let mut t = vec![0f32; k * expected_classes];
-                for c in 0..expected_classes {
-                    for j in 0..k {
-                        t[j * expected_classes + c] = raw_w[c * k + j];
-                    }
-                }
-                (k, t)
-            } else {
-                if wt.dims[1] != expected_classes as i64 || wt.dims[0] <= 0 {
-                    return None;
-                }
-                (wt.dims[0] as usize, raw_w)
-            };
-            (skip_identity(&producer, proj_node.input[0].as_str()), k, w)
-        }
-        _ => return None,
+    let tail = producer(graph, skip_identity(graph, &sm_node.input[0]))?;
+    let (proj_node, bias) = if tail.op_type.as_deref() == Some("Add") {
+        let [a, b] = tail.input.as_slice() else { return None };
+        let (input, bias) = [(a, b), (b, a)].into_iter().find_map(|(input, name)| {
+            let t = initializer(name)?;
+            is_class_bias(&t.dims, expected_classes).then_some((input, t))
+        })?;
+        (producer(graph, skip_identity(graph, input))?, Some(onnx_tensor_f32(bias)?))
+    } else {
+        (tail, None)
     };
+
+    // Gemm takes rank-two inputs. The tiled path needs [batch, time, channels].
+    if proj_node.op_type.as_deref()? != "MatMul" || proj_node.input.len() != 2 {
+        return None;
+    }
+    let wt = initializer(&proj_node.input[1])?;
+    if wt.dims.len() != 2 || wt.dims[1] != expected_classes as i64 || wt.dims[0] <= 0 {
+        return None;
+    }
+    let weight = NdTensor::from_data([wt.dims[0] as usize, expected_classes], onnx_tensor_f32(wt)?);
+    let lhs_name = skip_identity(graph, &proj_node.input[0]);
 
     // rten's `TransposeFusion` fuses a preceding `Transpose([0, 2, 1])` into `FusedMatMul`
     // and removes the `Transpose` operator. Stepping back to its input gives a guaranteed live
     // `[B, K, T]` node and skips the transpose copy inside rten.
-    let (hidden_name, transposed) = if let Some(&t_node) = producer.get(lhs_name)
+    let (hidden_name, transposed) = if let Some(t_node) = producer(graph, lhs_name)
         && t_node.op_type.as_deref() == Some("Transpose")
         && t_node.input.len() == 1
-        && onnx_attr_ints(t_node, "perm") == Some(&[0, 2, 1])
+        && attribute(t_node, "perm").is_some_and(|a| a.ints == [0, 2, 1])
     {
-        (skip_identity(&producer, t_node.input[0].as_str()).to_string(), true)
+        (skip_identity(graph, &t_node.input[0]).to_string(), true)
     } else {
         (lhs_name.to_string(), false)
     };
 
-    Some(CtcHeadSpec { hidden_name, transposed, in_dim, num_classes: expected_classes, weight, bias })
+    Some(CtcHeadSpec { hidden_name, transposed, weight, bias })
 }
 
 /// A CTC text recognition model with its character list.
@@ -388,14 +311,11 @@ impl Recognizer {
         let ctc_head = head_spec.and_then(|spec| {
             let input_id = *model.input_ids().first()?;
             let hidden_id = model.find_node(&spec.hidden_name)?;
-            let w_mat = NdTensorView::from_data([spec.in_dim, spec.num_classes], spec.weight.as_slice());
-            let packed_w = GemmExecutor::<f32>::new().prepack_b(w_mat);
+            let packed_w = GemmExecutor::<f32>::new().prepack_b(spec.weight.view());
             Some(CtcHead {
                 input_id,
                 hidden_id,
                 transposed: spec.transposed,
-                in_dim: spec.in_dim,
-                num_classes: spec.num_classes,
                 packed_w,
                 bias: spec.bias,
             })
@@ -432,7 +352,7 @@ pub struct PaddleConfig {
     pub det_max_side_fast: u32,
     /// Longest side of the detection input for `Quality::Accurate`.
     pub det_max_side_accurate: u32,
-    /// Lines per recognition batch.
+    /// Maximum lines in flight. Each line now runs in its own batch to avoid padding.
     pub rec_batch: usize,
     /// Inference threads. `None` uses rten's default: every physical core (only on macOS just
     /// the performance ones). Set it lower to leave room for the UI while OCR runs in the background.
@@ -441,6 +361,7 @@ pub struct PaddleConfig {
 
 impl Default for PaddleConfig {
     fn default() -> Self {
+        const THREAD_LIMIT: usize = 16;
         // Android: two. rten's default there is every core, a phone's little ones too, and its scans
         // read each page in the background as the next is taken: a page took 45-50% more CPU on 9
         // threads (the Pixel 8a's cores) than on 2, for an answer no one waits for (the owner's
@@ -453,9 +374,11 @@ impl Default for PaddleConfig {
         } else if cfg!(target_arch = "wasm32") {
             None
         } else {
-            std::thread::available_parallelism().ok().map(|n| n.get()).filter(|&n| n > 16).map(|_| 16)
+            std::thread::available_parallelism().ok().filter(|n| n.get() > THREAD_LIMIT).map(|_| THREAD_LIMIT)
         };
-        PaddleConfig { det_max_side_fast: 1280, det_max_side_accurate: 2048, rec_batch: 6, threads }
+        // A line no longer shares a padded tensor with its neighbours. By default
+        // let the inference thread budget determine the number of active lines.
+        PaddleConfig { det_max_side_fast: 1280, det_max_side_accurate: 2048, rec_batch: THREAD_LIMIT, threads }
     }
 }
 
@@ -684,7 +607,8 @@ impl PaddleEngine {
         let (w, h) = (image.width() as f32, image.height() as f32);
         let s = 256.0 / w.min(h);
         let (rw, rh) = ((w * s).round().max(224.0) as u32, (h * s).round().max(224.0) as u32);
-        let rgb = image.resize_rgb(rw, rh);
+        let run = self.run_options();
+        let rgb = run_pool(&run).run(|| image.resize_rgb(rw, rh));
         let (ox, oy) = ((rw - 224) / 2, (rh - 224) / 2);
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -699,7 +623,7 @@ impl PaddleEngine {
             }
         }
         let input = NdTensor::from_data([1, 3, 224, 224], data);
-        let out = ori.model.run_one(input.into(), self.run_options()).map_err(model_err)?;
+        let out = ori.model.run_one(input.into(), run).map_err(model_err)?;
         let out: NdTensor<f32, 2> = out.try_into().map_err(|_| OcrError::Model("orientation output".into()))?;
         let probs: Vec<f32> = out.iter().copied().collect();
         let (best, p) = probs.iter().enumerate().fold((0, f32::MIN), |a, (i, &p)| if p > a.1 { (i, p) } else { a });
@@ -844,22 +768,14 @@ impl PaddleEngine {
     }
 
     fn detect_page_boxes(&self, det: &Detector, img: ImageRef<'_>, max_side: u32, cancel: &CancelToken) -> Result<Vec<(Strip, f32)>, OcrError> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            cancel.check()?;
-            detect(det, img, max_side, None)
-        }
+        let run = self.run_options();
+        let scale = det_scale(img.width(), img.height(), max_side);
+        let pool = run_pool(&run);
+        let ink = pool.run(|| PageInkMap::analyze(img));
+        let roi = detection_area(ink.as_ref(), img, scale);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let scale = det_scale(img.width(), img.height(), max_side);
             let n_threads = self.effective_threads();
-            let ink = PageInkMap::analyze(img, true);
-            let roi = ink.as_ref().map(|m| m.content_roi(img.width(), img.height(), scale)).unwrap_or(PixelRect {
-                x: 0,
-                y: 0,
-                width: img.width(),
-                height: img.height(),
-            });
             let (roi_nw, roi_nh) = det_dims(roi.width, roi.height, scale);
 
             // Band-parallel det breaks rten's single-threaded B=1 bottleneck on large Accurate-mode
@@ -868,10 +784,10 @@ impl PaddleEngine {
             if n_threads >= 4
                 && roi_nw * roi_nh >= 700_000
                 && let Some(ink_map) = &ink
-                && let Some(bands) = ink_map.plan_det_bands(img, roi, scale, n_threads)
+                && let Some(bands) = pool.run(|| ink_map.plan_det_bands(img, roi, scale))
             {
                 let k = bands.len();
-                let threads_per_band = (n_threads / k).max(1);
+                let threads_per_band = n_threads / k;
                 if std::env::var_os("READER_OCR_TRACE").is_some() {
                     eprintln!("paddle: det band-parallel k={k} ({threads_per_band} threads/band), roi={}x{} ({roi_nw}x{roi_nh})", roi.width, roi.height);
                 }
@@ -882,13 +798,8 @@ impl PaddleEngine {
                         .zip(pools)
                         .map(|(band, pool)| {
                             scope.spawn(move || {
-                                cancel.check()?;
-                                let sub = img.crop(band);
-                                let (bnw, bnh) = det_dims(band.width, band.height, scale);
-                                let data = pool.run(|| sub.resize_bgr_chw(bnw, bnh, threads_per_band > 1));
-                                cancel.check()?;
                                 let run_opt = Some(RunOptions::default().with_thread_pool(Some(pool)));
-                                detect_tensor(det, data, bnw, bnh, band, run_opt)
+                                detect_area(det, img, band, scale, run_opt, cancel)
                             })
                         })
                         .collect();
@@ -898,15 +809,12 @@ impl PaddleEngine {
                 for res in results {
                     all.extend(res?);
                 }
-                return Ok(dedup_strips(all));
+                // Bands are disjoint. Even within one band, adjacent slanted lines
+                // can have almost identical axis-aligned bounds.
+                return Ok(all);
             }
-
-            cancel.check()?;
-            let sub = img.crop(roi);
-            let data = sub.resize_bgr_chw(roi_nw, roi_nh, n_threads > 1);
-            cancel.check()?;
-            detect_tensor(det, data, roi_nw, roi_nh, roi, self.run_options())
         }
+        detect_area(det, img, roi, scale, run, cancel)
     }
 
     fn read_lines_engine(&self, rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
@@ -919,13 +827,12 @@ impl PaddleEngine {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let n_workers = self.effective_threads().min(boxes.len()).max(1);
-            if n_workers == 1 {
-                let pools = self.rec_worker_pools(1);
-                let run_opt = Some(RunOptions::default().with_thread_pool(Some(pools[0].clone())));
-                return read_lines_seq(rec, img, boxes, run_opt, Some(pools[0].as_ref()), cancel);
-            }
+            let n_workers = self.effective_threads().min(self.config.rec_batch).min(boxes.len()).max(1);
             let pools = self.rec_worker_pools(n_workers);
+            if n_workers == 1 {
+                let run_opt = Some(RunOptions::default().with_thread_pool(Some(pools[0].clone())));
+                return read_lines_seq(rec, img, boxes, run_opt, cancel);
+            }
             read_lines_parallel(rec, img, boxes, &pools, cancel)
         }
     }
@@ -1063,65 +970,38 @@ fn det_dims(w: u32, h: u32, scale: f32) -> (usize, usize) {
 }
 
 #[inline]
-fn pixel_rgb_fast(px: &[u8]) -> [u8; 3] {
-    if px[3] == 255 {
-        [px[0], px[1], px[2]]
-    } else {
-        let a = px[3] as u32;
-        let inv = 255 * (255 - a);
-        [
-            ((px[0] as u32 * a + inv) / 255) as u8,
-            ((px[1] as u32 * a + inv) / 255) as u8,
-            ((px[2] as u32 * a + inv) / 255) as u8,
-        ]
-    }
+fn is_ink(pixel: [u8; 3], paper: [u8; 3]) -> bool {
+    // The detector read text just 5 levels darker than white. Keep the whole
+    // background interval narrower than that, even on a noisy page.
+    pixel[0].abs_diff(paper[0]).max(pixel[1].abs_diff(paper[1])).max(pixel[2].abs_diff(paper[2])) > 2
 }
 
-#[inline]
-fn max_channel_diff(a: [u8; 3], b: [u8; 3]) -> u8 {
-    a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
-}
-
-/// Fast coarse ink projection for scale-preserving content-bbox cropping and zero-cut band splits.
+/// Horizontal ink spans in source pixels. An empty span means a blank row.
 struct PageInkMap {
-    step: usize,
+    rows: Vec<Range<u32>>,
     #[cfg(not(target_arch = "wasm32"))]
     bg: [u8; 3],
-    #[cfg(not(target_arch = "wasm32"))]
-    thr: u8,
-    row_ink: Vec<u32>,
-    row_xmin: Vec<u32>,
-    row_xmax: Vec<u32>,
 }
 
 impl PageInkMap {
-    fn analyze(img: ImageRef<'_>, parallel: bool) -> Option<Self> {
+    fn analyze(img: ImageRef<'_>) -> Option<Self> {
         use rayon::prelude::*;
         let (w, h) = (img.width(), img.height());
         if w < 64 || h < 64 {
             return None;
         }
-        // Estimate paper background color and noise on a ~64x64 grid (~4096 samples).
-        let sx = (w / 64).max(1);
-        let sy = (h / 64).max(1);
+        // Estimate the paper color on a roughly 64x64 grid.
+        let sx = w / 64;
+        let sy = h / 64;
         let mut samples = Vec::with_capacity(4225);
         let mut hist = [0u32; 32];
-        let mut y = sy / 2;
-        while y < h {
-            let row = img.row(y);
-            let mut x = sx / 2;
-            while x < w {
-                let o = x as usize * 4;
-                let rgb = pixel_rgb_fast(&row[o..o + 4]);
+        for y in (sy / 2..h).step_by(sy as usize) {
+            for x in (sx / 2..w).step_by(sx as usize) {
+                let rgb = img.rgb(x, y);
                 let luma = ((rgb[0] as u32 * 77 + rgb[1] as u32 * 150 + rgb[2] as u32 * 29) >> 8) as usize;
                 hist[luma >> 3] += 1;
                 samples.push((rgb, luma >> 3));
-                x += sx;
             }
-            y += sy;
-        }
-        if samples.is_empty() {
-            return None;
         }
         let best_bin = hist.iter().enumerate().max_by_key(|&(_, &c)| c).map(|(i, _)| i)?;
         let (mut sr, mut sg, mut sb, mut sc) = (0u64, 0u64, 0u64, 0u64);
@@ -1133,569 +1013,196 @@ impl PageInkMap {
                 sc += 1;
             }
         }
-        if sc == 0 {
-            return None;
-        }
         let bg = [(sr / sc) as u8, (sg / sc) as u8, (sb / sc) as u8];
-        let mut bg_diffs: Vec<u8> = samples.iter().map(|&(rgb, _)| max_channel_diff(rgb, bg)).filter(|&d| d <= 36).collect();
-        // Require at least 40% uniform background; otherwise it's a photo/gradient -> keep full image.
-        if bg_diffs.len() * 10 < samples.len() * 4 {
-            return None;
-        }
-        let mid = bg_diffs.len() / 2;
-        let mad = *bg_diffs.select_nth_unstable(mid).1;
-        let sigma = (mad as f32 * 1.4826).max(1.0);
-        let thr = (4.0 * sigma).clamp(12.0, 28.0).round() as u8;
-        let bg_count = samples.iter().filter(|&&(rgb, _)| max_channel_diff(rgb, bg) <= thr).count();
+        // Keep the full image when less than 40% looks like uniform paper.
+        let bg_count = samples.iter().filter(|&&(rgb, _)| !is_ink(rgb, bg)).count();
         if bg_count * 10 < samples.len() * 4 {
             return None;
         }
 
-        let step = if w.max(h) > 1600 { 2usize } else { 1usize };
-        let gw = (w as usize).div_ceil(step);
-        let gh = (h as usize).div_ceil(step);
-
-        let scan_row = |gy: usize| -> (u32, u32, u32) {
-            let row = img.row((gy * step) as u32);
-            let mut count = 0u32;
-            let mut xmin = u32::MAX;
-            let mut xmax = 0u32;
-            for gx in 0..gw {
-                let o = gx * step * 4;
-                let rgb = pixel_rgb_fast(&row[o..o + 4]);
-                if max_channel_diff(rgb, bg) > thr {
-                    count += 1;
-                    let gxu = gx as u32;
-                    if gxu < xmin {
-                        xmin = gxu;
-                    }
-                    xmax = gxu;
-                }
-            }
-            (count, xmin, xmax)
-        };
-
-        let stats: Vec<(u32, u32, u32)> = if parallel {
-            (0..gh).into_par_iter().map(scan_row).collect()
-        } else {
-            (0..gh).map(scan_row).collect()
-        };
-
-        let mut row_ink = Vec::with_capacity(gh);
-        let mut row_xmin = Vec::with_capacity(gh);
-        let mut row_xmax = Vec::with_capacity(gh);
-        for (c, x0, x1) in stats {
-            row_ink.push(c);
-            row_xmin.push(x0);
-            row_xmax.push(x1);
-        }
-
-        Some(PageInkMap {
-            step,
+        // These extrema decide which pixels never reach the detector. A stride
+        // of two can skip a whole thin glyph in the page or a band's margin.
+        let rows = (0..h).into_par_iter().map(|y| {
+            let pixels = img.row(y).as_chunks::<4>().0;
+            let ink = |px: &[u8; 4]| is_ink(opaque_rgb(px), bg);
+            let Some(left) = pixels.iter().position(ink) else { return 0..0 };
+            let right = pixels.iter().rposition(ink).unwrap();
+            left as u32..right as u32 + 1
+        }).collect();
+        Some(Self {
+            rows,
             #[cfg(not(target_arch = "wasm32"))]
             bg,
-            #[cfg(not(target_arch = "wasm32"))]
-            thr,
-            row_ink,
-            row_xmin,
-            row_xmax,
         })
     }
 
-    fn content_roi(&self, w: u32, h: u32, scale: f32) -> PixelRect {
-        let full = PixelRect { x: 0, y: 0, width: w, height: h };
-        let Some(gy0) = self.row_ink.iter().position(|&c| c > 0) else {
-            return full;
+    fn crop_rows(&self, area: PixelRect, scale: f32) -> Option<PixelRect> {
+        let rows = &self.rows[area.y as usize..(area.y + area.height) as usize];
+        let top = rows.iter().position(|row| !row.is_empty())? as u32;
+        let bottom = rows.iter().rposition(|row| !row.is_empty())? as u32 + 1;
+        let x = expand_span(ink_extent(rows)?, area.x..area.x + area.width, scale);
+        let y = expand_span(area.y + top..area.y + bottom, area.y..area.y + area.height, scale);
+        Some(PixelRect { x: x.start, y: y.start, width: x.end - x.start, height: y.end - y.start })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plan_det_bands(&self, img: ImageRef<'_>, roi: PixelRect, scale: f32) -> Option<Vec<PixelRect>> {
+        let (nw, nh) = det_dims(roi.width, roi.height, scale);
+        let max_bands = match nh {
+            1536.. => 4,
+            1280.. => 3,
+            768.. => 2,
+            _ => 1,
         };
-        let Some(gy1) = self.row_ink.iter().rposition(|&c| c > 0) else {
-            return full;
-        };
-        let mut gx0 = u32::MAX;
-        let mut gx1 = 0u32;
-        for gy in gy0..=gy1 {
-            if self.row_ink[gy] > 0 {
-                gx0 = gx0.min(self.row_xmin[gy]);
-                gx1 = gx1.max(self.row_xmax[gy]);
+        if max_bands >= 2 {
+            let top = self.rows.iter().position(|r| !r.is_empty())? as u32;
+            let bottom = self.rows.iter().rposition(|r| !r.is_empty())? as u32 + 1;
+            let min_gap = 6.max((img.height() as f32 * 0.003).ceil() as u32);
+            let gaps = gutters(&self.rows[top as usize..bottom as usize], top, min_gap);
+            for k in (2..=max_bands).rev() {
+                if let Some(bands) = self.horizontal_bands(roi, scale, top..bottom, &gaps, k) {
+                    return Some(bands);
+                }
             }
         }
-        if gx0 > gx1 {
-            return full;
+        if nw < 768 {
+            return None;
         }
-        let step = self.step as u32;
-        let ink_x0 = gx0 * step;
-        let ink_x1 = ((gx1 + 1) * step).min(w);
-        let ink_y0 = gy0 as u32 * step;
-        let ink_y1 = ((gy1 as u32 + 1) * step).min(h);
-
-        let pad = ((48.0 / scale).ceil() as u32).max(32);
-        let (x0, x1) = expand_span(ink_x0, ink_x1, pad, ((256.0 / scale).ceil() as u32).min(w), 0, w);
-        let (y0, y1) = expand_span(ink_y0, ink_y1, pad, ((256.0 / scale).ceil() as u32).min(h), 0, h);
-
-        let (full_nw, full_nh) = det_dims(w, h, scale);
-        let (roi_nw, roi_nh) = det_dims(x1 - x0, y1 - y0, scale);
-        if roi_nw * roi_nh * 100 >= full_nw * full_nh * 92 {
-            full
-        } else {
-            PixelRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
-        }
+        self.vertical_bands(img, roi, scale)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn plan_det_bands(&self, img: ImageRef<'_>, roi: PixelRect, scale: f32, n_threads: usize) -> Option<Vec<PixelRect>> {
-        let (roi_nw, roi_nh) = det_dims(roi.width, roi.height, scale);
-        let pad_px = ((48.0 / scale).ceil() as u32).max(32);
-        let min_w_floor = ((256.0 / scale).ceil() as u32).min(roi.width);
-        let min_h_floor = ((256.0 / scale).ceil() as u32).min(roi.height);
-
-        // 1. Horizontal band split along full-width zero-ink gutters.
-        let max_k = if roi_nh >= 1536 && n_threads >= 4 {
-            4
-        } else if roi_nh >= 1280 && n_threads >= 3 {
-            3
-        } else if roi_nh >= 768 {
-            2
-        } else {
-            1
-        };
-        if max_k >= 2
-            && let Some(bands) = self.try_horizontal_bands(img, roi, scale, max_k, pad_px, min_w_floor)
-        {
-            return Some(bands);
-        }
-
-        // 2. Vertical column split fallback (e.g. 2-column pages with staggered line heights).
-        if roi_nw >= 768
-            && let Some(bands) = self.try_vertical_bands(img, roi, scale, pad_px, min_h_floor)
-        {
-            return Some(bands);
-        }
-
-        None
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn try_horizontal_bands(
-        &self,
-        img: ImageRef<'_>,
-        roi: PixelRect,
-        scale: f32,
-        max_k: usize,
-        pad_px: u32,
-        min_w_floor: u32,
-    ) -> Option<Vec<PixelRect>> {
-        let step = self.step;
-        let gy_start = roi.y as usize / step;
-        let gy_end = ((roi.y + roi.height) as usize).div_ceil(step).min(self.row_ink.len());
-        if gy_end <= gy_start {
-            return None;
-        }
-        let first_ink = (gy_start..gy_end).find(|&gy| self.row_ink[gy] > 0)?;
-        let last_ink = (gy_start..gy_end).rev().find(|&gy| self.row_ink[gy] > 0)?;
-        if last_ink <= first_ink {
-            return None;
-        }
-        let min_gutter_h = 6u32.max((img.height() as f32 * 0.003).ceil() as u32);
-
-        // Collect interior coarse zero-ink runs.
-        let mut coarse_gutters: Vec<(u32, u32)> = Vec::new();
-        let mut gy = first_ink + 1;
-        while gy < last_ink {
-            if self.row_ink[gy] == 0 {
-                let g0 = gy;
-                while gy < last_ink && self.row_ink[gy] == 0 {
-                    gy += 1;
-                }
-                let y0 = (g0 * step) as u32;
-                let y1 = ((gy * step) as u32).min(roi.y + roi.height);
-                if y1.saturating_sub(y0) + 2 * step as u32 >= min_gutter_h {
-                    coarse_gutters.push((y0, y1));
-                }
+    fn horizontal_bands(&self, roi: PixelRect, scale: f32, ink: Range<u32>, gaps: &[Range<u32>], k: u32) -> Option<Vec<PixelRect>> {
+        let span = ink.end - ink.start;
+        let window = (span / (2 * k)).min(span / 5).max(32);
+        let end = roi.y + roi.height;
+        // The detector rounds to multiples of 32. Leave room for 384 pixels per remaining band.
+        let min_height = (369.0 / scale).ceil() as u32;
+        let mut start = roi.y;
+        let mut bands = Vec::with_capacity(k as usize);
+        for j in 1..=k {
+            let cut = if j == k {
+                end
             } else {
-                gy += 1;
-            }
-        }
-        if coarse_gutters.is_empty() {
-            return None;
-        }
-
-        let roi_x0 = roi.x;
-        let roi_x1 = roi.x + roi.width;
-        let roi_y0 = roi.y;
-        let roi_y1 = roi.y + roi.height;
-        let ink_y0 = ((first_ink * step) as u32).max(roi_y0);
-        let ink_y1 = (((last_ink + 1) * step) as u32).min(roi_y1);
-        let ink_span = ink_y1.saturating_sub(ink_y0).max(1);
-        let min_h_floor = ((256.0 / scale).ceil() as u32).min(roi.height);
-
-        for k in (2..=max_k).rev() {
-            let mut splits: Vec<(u32, u32)> = Vec::with_capacity(k - 1);
-            let mut prev_min_y = roi_y0;
-            let mut ok = true;
-            let window = (ink_span / (2 * k as u32)).min(ink_span / 5).max(32);
-
-            for j in 1..k {
-                let target = ink_y0 + (j as u32 * ink_span) / k as u32;
-                let mut candidates: Vec<(f32, u32, u32)> = coarse_gutters
-                    .iter()
-                    .filter_map(|&(g0, g1)| {
-                        let mid = (g0 + g1) / 2;
-                        if g0 <= prev_min_y || mid.abs_diff(target) > window {
-                            return None;
-                        }
-                        let dist_score = mid.abs_diff(target) as f32 / ink_span as f32;
-                        let width_bonus = 0.08 * ((g1 - g0).min(48) as f32 / 48.0);
-                        Some((dist_score - width_bonus, g0, g1))
-                    })
-                    .collect();
-                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-                let mut chosen = None;
-                let rem_bands = (k - j) as u32;
-                // `det_dims` rounds to nearest 32, so `>= 369` scaled px rounds to `>= 384`.
-                let min_band_px = (369.0 / scale).ceil() as u32;
-                for (_, g0, g1) in candidates {
-                    if let Some((v0, v1)) = self.verify_h_gutter(img, roi_x0, roi_x1, g0.saturating_sub(step as u32).max(roi_y0), (g1 + step as u32).min(roi_y1), min_gutter_h) {
-                        let v_mid = (v0 + v1) / 2;
-                        if v_mid > prev_min_y
-                            && det_dims(roi.width, v_mid - prev_min_y, scale).1 >= 384
-                            && roi_y1.saturating_sub(v_mid) >= rem_bands * min_band_px
-                        {
-                            chosen = Some((v0, v1));
-                            break;
-                        }
+                let target = ink.start + j * span / k;
+                // Prefer a wide gutter near the equal-work split, breaking ties in page order.
+                gaps.iter().filter_map(|gap| {
+                    let mid = gap.start.midpoint(gap.end);
+                    let dist = mid.abs_diff(target);
+                    if gap.start <= start || dist > window || det_dims(roi.width, mid - start, scale).1 < 384
+                        || end - mid < (k - j) * min_height {
+                        return None;
                     }
-                }
-                match chosen {
-                    Some((v0, v1)) => {
-                        prev_min_y = (v0 + v1) / 2;
-                        splits.push((v0, v1));
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                continue;
-            }
-
-            let mut bands = Vec::with_capacity(k);
-            let mut all_valid = true;
-            for bi in 0..k {
-                let lim_top = if bi == 0 { roi_y0 } else { (splits[bi - 1].0 + splits[bi - 1].1) / 2 };
-                let lim_bot = if bi + 1 == k { roi_y1 } else { (splits[bi].0 + splits[bi].1) / 2 };
-
-                // Tighten both vertical and horizontal bounds to this band's own ink span inside
-                // `[lim_top..lim_bot]`, dropping giant empty interior gutters (e.g. sparse cover
-                // pages with a lone footer line) while keeping each band >= 256 det-px tall.
-                let bgy0 = (lim_top as usize / step).min(self.row_ink.len());
-                let bgy1 = (lim_bot as usize).div_ceil(step).min(self.row_ink.len());
-                let Some(f_gy) = (bgy0..bgy1).find(|&gy| self.row_ink[gy] > 0) else {
-                    continue;
-                };
-                let l_gy = (bgy0..bgy1).rev().find(|&gy| self.row_ink[gy] > 0).unwrap();
-                let iy0 = ((f_gy * step) as u32).max(lim_top);
-                let iy1 = (((l_gy + 1) * step) as u32).min(lim_bot);
-                let (by0, by1) = expand_span(iy0, iy1, pad_px, min_h_floor.min(lim_bot - lim_top), lim_top, lim_bot);
-                if by1 <= by0 || det_dims(roi.width, by1 - by0, scale).1 < 256 {
-                    all_valid = false;
-                    break;
-                }
-
-                let mut gx0 = u32::MAX;
-                let mut gx1 = 0u32;
-                for gy in f_gy..=l_gy {
-                    if self.row_ink[gy] > 0 {
-                        gx0 = gx0.min(self.row_xmin[gy]);
-                        gx1 = gx1.max(self.row_xmax[gy]);
-                    }
-                }
-                let (bx0, bx1) = if gx0 <= gx1 {
-                    let ix0 = (gx0 * step as u32).max(roi_x0);
-                    let ix1 = ((gx1 + 1) * step as u32).min(roi_x1);
-                    if ix0 < ix1 {
-                        expand_span(ix0, ix1, pad_px, min_w_floor, roi_x0, roi_x1)
-                    } else {
-                        (roi_x0, roi_x1)
-                    }
-                } else {
-                    (roi_x0, roi_x1)
-                };
-
-                bands.push(PixelRect { x: bx0, y: by0, width: bx1 - bx0, height: by1 - by0 });
-            }
-            if all_valid && bands.len() >= 2 {
-                return Some(bands);
-            }
-        }
-        None
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn try_vertical_bands(
-        &self,
-        img: ImageRef<'_>,
-        roi: PixelRect,
-        scale: f32,
-        pad_px: u32,
-        min_h_floor: u32,
-    ) -> Option<Vec<PixelRect>> {
-        use rayon::prelude::*;
-        let step = self.step;
-        let roi_x0 = roi.x as usize;
-        let roi_x1 = (roi.x + roi.width) as usize;
-        let roi_y0 = roi.y as usize;
-        let roi_y1 = (roi.y + roi.height) as usize;
-        let cg_w = (roi_x1 - roi_x0).div_ceil(step);
-        let cg_h = (roi_y1 - roi_y0).div_ceil(step);
-        if cg_w < 8 || cg_h == 0 {
-            return None;
-        }
-
-        // 1D vertical projection inside ROI (plus per-column vertical span for tightening).
-        let (col_ink, col_ymin, col_ymax) = (0..cg_h)
-            .into_par_iter()
-            .fold(
-                || (vec![0u32; cg_w], vec![u32::MAX; cg_w], vec![0u32; cg_w]),
-                |(mut ci, mut ymn, mut ymx), r| {
-                    let y = (roi_y0 + r * step) as u32;
-                    let row = img.row(y);
-                    for c in 0..cg_w {
-                        let o = (roi_x0 + c * step) * 4;
-                        let rgb = pixel_rgb_fast(&row[o..o + 4]);
-                        if max_channel_diff(rgb, self.bg) > self.thr {
-                            ci[c] += 1;
-                            if y < ymn[c] {
-                                ymn[c] = y;
-                            }
-                            if y > ymx[c] {
-                                ymx[c] = y;
-                            }
-                        }
-                    }
-                    (ci, ymn, ymx)
-                },
-            )
-            .reduce(
-                || (vec![0u32; cg_w], vec![u32::MAX; cg_w], vec![0u32; cg_w]),
-                |(mut a_ci, mut a_mn, mut a_mx), (b_ci, b_mn, b_mx)| {
-                    for i in 0..cg_w {
-                        a_ci[i] += b_ci[i];
-                        a_mn[i] = a_mn[i].min(b_mn[i]);
-                        a_mx[i] = a_mx[i].max(b_mx[i]);
-                    }
-                    (a_ci, a_mn, a_mx)
-                },
-            );
-
-        let min_gutter_w = 12u32.max((img.width() as f32 * 0.008).ceil() as u32);
-        let mid_lo = roi.x + roi.width * 35 / 100;
-        let mid_hi = roi.x + roi.width * 65 / 100;
-        let center = roi.x + roi.width / 2;
-
-        let mut candidates: Vec<(f32, u32, u32)> = Vec::new();
-        let mut c = 0usize;
-        while c < cg_w {
-            if col_ink[c] == 0 {
-                let c0 = c;
-                while c < cg_w && col_ink[c] == 0 {
-                    c += 1;
-                }
-                let x0 = roi.x + (c0 * step) as u32;
-                let x1 = (roi.x + (c * step) as u32).min(roi.x + roi.width);
-                let gmid = (x0 + x1) / 2;
-                if gmid >= mid_lo && gmid <= mid_hi && x1.saturating_sub(x0) + 2 * step as u32 >= min_gutter_w {
-                    let dist = gmid.abs_diff(center) as f32 / roi.width as f32;
-                    let width_bonus = 0.2 * ((x1 - x0).min(64) as f32 / 64.0);
-                    candidates.push((dist - width_bonus, x0, x1));
-                }
-            } else {
-                c += 1;
-            }
-        }
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        for (_, g0, g1) in candidates {
-            let sx0 = g0.saturating_sub(step as u32).max(roi.x);
-            let sx1 = (g1 + step as u32).min(roi.x + roi.width);
-            let Some((v0, v1)) = self.verify_v_gutter(img, sx0, sx1, roi.y, roi.y + roi.height, min_gutter_w) else {
-                continue;
+                    let bonus = 0.08 * ((gap.end - gap.start).min(48) as f32 / 48.0);
+                    Some((dist as f32 / span as f32 - bonus, mid))
+                }).min_by(|a, b| a.0.total_cmp(&b.0))?.1
             };
-            let v_mid = (v0 + v1) / 2;
-            let pad = ((v1 - v0) / 2).min(32);
-            let mut l_x1 = (v0 + pad).min(v_mid);
-            let mut r_x0 = (v1 - pad).max(v_mid);
-            if det_dims(l_x1.saturating_sub(roi.x), roi.height, scale).0 < 384 {
-                l_x1 = v_mid;
-            }
-            if det_dims((roi.x + roi.width).saturating_sub(r_x0), roi.height, scale).0 < 384 {
-                r_x0 = v_mid;
-            }
-            if l_x1 <= roi.x || roi.x + roi.width <= r_x0 {
-                continue;
-            }
-            if det_dims(l_x1 - roi.x, roi.height, scale).0 < 384 || det_dims(roi.x + roi.width - r_x0, roi.height, scale).0 < 384 {
-                continue;
-            }
-
-            let tighten_y = |bx0: u32, bx1: u32| -> (u32, u32) {
-                let c0 = ((bx0 - roi.x) as usize / step).min(cg_w);
-                let c1 = ((bx1 - roi.x) as usize).div_ceil(step).min(cg_w);
-                let mut ym0 = u32::MAX;
-                let mut ym1 = 0u32;
-                for ci in c0..c1 {
-                    if col_ink[ci] > 0 {
-                        ym0 = ym0.min(col_ymin[ci]);
-                        ym1 = ym1.max(col_ymax[ci]);
-                    }
-                }
-                if ym0 <= ym1 {
-                    let iy0 = ym0.max(roi.y);
-                    let iy1 = (ym1 + step as u32).min(roi.y + roi.height);
-                    if iy0 < iy1 {
-                        return expand_span(iy0, iy1, pad_px, min_h_floor, roi.y, roi.y + roi.height);
-                    }
-                }
-                (roi.y, roi.y + roi.height)
-            };
-
-            let (ly0, ly1) = tighten_y(roi.x, l_x1);
-            let (ry0, ry1) = tighten_y(r_x0, roi.x + roi.width);
-            return Some(vec![
-                PixelRect { x: roi.x, y: ly0, width: l_x1 - roi.x, height: ly1 - ly0 },
-                PixelRect { x: r_x0, y: ry0, width: roi.x + roi.width - r_x0, height: ry1 - ry0 },
-            ]);
-        }
-        None
-    }
-    /// Verify at full pixel resolution (stride 1) that `[y_start..y_end)` contains a contiguous run of
-    /// at least `min_h` rows with zero ink pixels across `[x0..x1)`.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn verify_h_gutter(&self, img: ImageRef<'_>, x0: u32, x1: u32, y_start: u32, y_end: u32, min_h: u32) -> Option<(u32, u32)> {
-        let (mut best_s, mut best_e) = (0u32, 0u32);
-        let mut cur_s = None;
-        let ox0 = x0 as usize * 4;
-        let ox1 = x1 as usize * 4;
-        for y in y_start..y_end {
-            let slice = &img.row(y)[ox0..ox1];
-            let clean = slice.as_chunks::<4>().0.iter().all(|px| max_channel_diff(pixel_rgb_fast(px), self.bg) <= self.thr);
-            if clean {
-                if cur_s.is_none() {
-                    cur_s = Some(y);
-                }
-                let s = cur_s.unwrap();
-                if y + 1 - s > best_e - best_s {
-                    best_s = s;
-                    best_e = y + 1;
-                }
-            } else {
-                cur_s = None;
-            }
-        }
-        (best_e - best_s >= min_h).then_some((best_s, best_e))
-    }
-
-    /// Verify at full pixel resolution (stride 1) that `[x_start..x_end)` contains a contiguous run of
-    /// at least `min_w` columns with zero ink pixels across `[y0..y1)`.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn verify_v_gutter(&self, img: ImageRef<'_>, x_start: u32, x_end: u32, y0: u32, y1: u32, min_w: u32) -> Option<(u32, u32)> {
-        if x_end <= x_start {
-            return None;
-        }
-        let width = (x_end - x_start) as usize;
-        let mut clean_col = vec![true; width];
-        let mut remaining = width;
-        let base_x = x_start as usize;
-        for y in y0..y1 {
-            let row = img.row(y);
-            for (i, clean) in clean_col.iter_mut().enumerate() {
-                if !*clean {
-                    continue;
-                }
-                let o = (base_x + i) * 4;
-                if max_channel_diff(pixel_rgb_fast(&row[o..o + 4]), self.bg) > self.thr {
-                    *clean = false;
-                    remaining -= 1;
-                }
-            }
-            if remaining < min_w as usize {
+            let band = self.crop_rows(PixelRect { y: start, height: cut - start, ..roi }, scale)?;
+            if det_dims(roi.width, band.height, scale).1 < 256 {
                 return None;
             }
+            bands.push(band);
+            start = cut;
         }
-        let (mut best_s, mut best_e) = (0usize, 0usize);
-        let mut cur_s = None;
-        for (i, &c) in clean_col.iter().enumerate() {
-            if c {
-                if cur_s.is_none() {
-                    cur_s = Some(i);
+        Some(bands)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn vertical_bands(&self, img: ImageRef<'_>, roi: PixelRect, scale: f32) -> Option<Vec<PixelRect>> {
+        use rayon::prelude::*;
+        // Staggered lines can leave no horizontal gutter on a two-column page.
+        let right = roi.x + roi.width;
+        let bottom = roi.y + roi.height;
+        let empty = || vec![0..0; roi.width as usize];
+        let columns = (roi.y..bottom).into_par_iter().fold(empty, |mut spans, y| {
+            let row = &img.row(y)[roi.x as usize * 4..right as usize * 4];
+            for (span, px) in spans.iter_mut().zip(row.as_chunks::<4>().0) {
+                if is_ink(opaque_rgb(px), self.bg) {
+                    *span = union_span(span.clone(), y..y + 1);
                 }
-                let s = cur_s.unwrap();
-                if i + 1 - s > best_e - best_s {
-                    best_s = s;
-                    best_e = i + 1;
-                }
-            } else {
-                cur_s = None;
             }
-        }
-        (best_e - best_s >= min_w as usize).then_some((x_start + best_s as u32, x_start + best_e as u32))
+            spans
+        }).reduce_with(|mut a, b| {
+            for (span, other) in a.iter_mut().zip(b) {
+                *span = union_span(span.clone(), other);
+            }
+            a
+        })?;
+
+        let min_gap = 12.max((img.width() as f32 * 0.008).ceil() as u32);
+        let center = roi.x + roi.width / 2;
+        let middle = roi.x + roi.width * 35 / 100..=roi.x + roi.width * 65 / 100;
+        let wide = |w| det_dims(w, roi.height, scale).0 >= 384;
+        let (_, gap) = gutters(&columns, roi.x, min_gap).into_iter().filter_map(|gap| {
+            let mid = gap.start.midpoint(gap.end);
+            if !middle.contains(&mid) || !wide(mid - roi.x) || !wide(right - mid) {
+                return None;
+            }
+            let bonus = 0.2 * ((gap.end - gap.start).min(64) as f32 / 64.0);
+            Some((mid.abs_diff(center) as f32 / roi.width as f32 - bonus, gap))
+        }).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let mid = gap.start.midpoint(gap.end);
+        let pad = ((gap.end - gap.start) / 2).min(32);
+        let left_end = if wide(gap.start + pad - roi.x) { gap.start + pad } else { mid };
+        let right_start = if wide(right - (gap.end - pad)) { gap.end - pad } else { mid };
+        let band = |x: Range<u32>| {
+            let slice = &columns[(x.start - roi.x) as usize..(x.end - roi.x) as usize];
+            let y = ink_extent(slice).map_or(roi.y..bottom, |ink| expand_span(ink, roi.y..bottom, scale));
+            PixelRect { x: x.start, width: x.end - x.start, y: y.start, height: y.end - y.start }
+        };
+        Some(vec![band(roi.x..left_end), band(right_start..right)])
     }
 }
 
-fn expand_span(start: u32, end: u32, pad: u32, min_len: u32, lo: u32, hi: u32) -> (u32, u32) {
-    let mut a = start.saturating_sub(pad).max(lo);
-    let mut b = end.saturating_add(pad).min(hi);
-    let cur = b.saturating_sub(a);
-    if cur < min_len {
-        let need = min_len - cur;
-        let left = need / 2;
-        let right = need - left;
-        a = a.saturating_sub(left).max(lo);
-        b = b.saturating_add(right).min(hi);
-        let cur2 = b.saturating_sub(a);
-        if cur2 < min_len {
-            let rem = min_len - cur2;
-            if a > lo {
-                a = a.saturating_sub(rem).max(lo);
-            } else {
-                b = b.saturating_add(rem).min(hi);
-            }
-        }
-    }
-    (a, b)
+fn union_span(a: Range<u32>, b: Range<u32>) -> Range<u32> {
+    if a.is_empty() { b } else if b.is_empty() { a } else { a.start.min(b.start)..a.end.max(b.end) }
+}
+
+fn ink_extent(spans: &[Range<u32>]) -> Option<Range<u32>> {
+    spans.iter().filter(|s| !s.is_empty()).cloned().reduce(union_span)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dedup_strips(mut boxes: Vec<(Strip, f32)>) -> Vec<(Strip, f32)> {
-    if boxes.len() <= 1 {
-        return boxes;
-    }
-    boxes.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut kept: Vec<(Strip, f32, Rect)> = Vec::with_capacity(boxes.len());
-    for (strip, score) in boxes {
-        let rect = strip.quad().bounds();
-        if kept.iter().any(|(_, _, r)| rect.iou(r) > 0.5) {
-            continue;
-        }
-        kept.push((strip, score, rect));
-    }
-    kept.into_iter().map(|(s, sc, _)| (s, sc)).collect()
+fn gutters(spans: &[Range<u32>], offset: u32, minimum: u32) -> Vec<Range<u32>> {
+    let mut pos = offset;
+    spans.chunk_by(|a, b| a.is_empty() == b.is_empty()).filter_map(|run| {
+        let start = pos;
+        pos += run.len() as u32;
+        (run[0].is_empty() && pos - start >= minimum).then_some(start..pos)
+    }).collect()
 }
 
-fn detect_tensor(det: &Detector, data: Vec<f32>, nw: usize, nh: usize, roi: PixelRect, run: Option<RunOptions>) -> Result<Vec<(Strip, f32)>, OcrError> {
+fn expand_span(ink: Range<u32>, limits: Range<u32>, scale: f32) -> Range<u32> {
+    let pad = ((48.0 / scale).ceil() as u32).max(32);
+    let start = ink.start.saturating_sub(pad).max(limits.start);
+    let end = ink.end.saturating_add(pad).min(limits.end);
+    let len = (end - start).max((256.0 / scale).ceil() as u32).min(limits.end - limits.start);
+    let start = start.saturating_sub((len - (end - start)) / 2).clamp(limits.start, limits.end - len);
+    start..start + len
+}
+
+fn detection_area(ink: Option<&PageInkMap>, img: ImageRef<'_>, scale: f32) -> PixelRect {
+    let full = PixelRect { x: 0, y: 0, width: img.width(), height: img.height() };
+    let pixels = |area: PixelRect| {
+        let (w, h) = det_dims(area.width, area.height, scale);
+        w as u64 * h as u64
+    };
+    ink.and_then(|m| m.crop_rows(full, scale)).filter(|&roi| pixels(roi) * 100 < pixels(full) * 92).unwrap_or(full)
+}
+
+fn detect_area(det: &Detector, img: ImageRef<'_>, roi: PixelRect, scale: f32, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(Strip, f32)>, OcrError> {
+    cancel.check()?;
+    let (nw, nh) = det_dims(roi.width, roi.height, scale);
+    let data = run_pool(&run).run(|| img.crop(roi).resize_bgr_chw(nw, nh));
+    cancel.check()?;
     let input = NdTensor::from_data([1, 3, nh, nw], data);
     let out = det.model.run_one(input.into(), run).map_err(model_err)?;
     let prob: NdTensor<f32, 4> = out.try_into().map_err(|_| OcrError::Model("detection output".into()))?;
-    let prob_slice: std::borrow::Cow<'_, [f32]> = match prob.data() {
-        Some(slice) => std::borrow::Cow::Borrowed(slice),
-        None => std::borrow::Cow::Owned(prob.iter().copied().collect()),
-    };
     let ox = roi.x as f32;
     let oy = roi.y as f32;
     let sx = roi.width as f32 / nw as f32;
     let sy = roi.height as f32 / nh as f32;
-    Ok(db_postprocess(&prob_slice, nw, nh, det.thresh, det.box_thresh, det.unclip_ratio)
+    Ok(db_postprocess(&prob.into_data(), nw, nh, det.thresh, det.box_thresh, det.unclip_ratio)
         .into_iter()
         .map(|(q, s)| (q.map(|p| Point::new(ox + p.x * sx, oy + p.y * sy)), s))
         .collect())
@@ -1704,14 +1211,9 @@ fn detect_tensor(det: &Detector, data: Vec<f32>, nw: usize, nh: usize, roi: Pixe
 /// Run text detection; returns line quads (text frame) and scores in image pixels.
 pub fn detect(det: &Detector, img: ImageRef<'_>, max_side: u32, run: Option<RunOptions>) -> Result<Vec<(Strip, f32)>, OcrError> {
     let scale = det_scale(img.width(), img.height(), max_side);
-    let parallel = !cfg!(target_arch = "wasm32");
-    let roi = PageInkMap::analyze(img, parallel)
-        .map(|m| m.content_roi(img.width(), img.height(), scale))
-        .unwrap_or(PixelRect { x: 0, y: 0, width: img.width(), height: img.height() });
-    let (nw, nh) = det_dims(roi.width, roi.height, scale);
-    let sub = img.crop(roi);
-    let data = sub.resize_bgr_chw(nw, nh, parallel);
-    detect_tensor(det, data, nw, nh, roi, run)
+    let ink = run_pool(&run).run(|| PageInkMap::analyze(img));
+    let roi = detection_area(ink.as_ref(), img, scale);
+    detect_area(det, img, roi, scale, run, &CancelToken::new())
 }
 
 fn cross(o: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -2018,14 +1520,14 @@ fn strip_rec_width(q: &Strip) -> usize {
 
 /// Conservatively trim empty leading/trailing horizontal whitespace from a straight 2-rib strip
 /// before recognition while preserving generous padding on both ends.
-fn trim_strip_horizontal(img: ImageRef<'_>, strip: &Strip) -> Strip {
+fn trim_strip_horizontal<'a>(img: ImageRef<'_>, strip: &'a Strip) -> Cow<'a, Strip> {
     if strip.ribs.len() != 2 {
-        return strip.clone();
+        return Cow::Borrowed(strip);
     }
     let len = strip.length();
     let thick = strip.thickness();
     if len <= 2.5 * thick || thick < 8.0 {
-        return strip.clone();
+        return Cow::Borrowed(strip);
     }
     let (tl, bl) = strip.ribs[0];
     let (tr, br) = strip.ribs[1];
@@ -2052,18 +1554,10 @@ fn trim_strip_horizontal(img: ImageRef<'_>, strip: &Strip) -> Strip {
             let iy = (py as i32).clamp(0, max_y as i32) as u32;
             let rgb = img.rgb(ix, iy);
             let luma = ((rgb[0] as u32 * 77 + rgb[1] as u32 * 150 + rgb[2] as u32 * 29) >> 8) as u8;
-            if luma < col_min[c] {
-                col_min[c] = luma;
-            }
-            if luma > col_max[c] {
-                col_max[c] = luma;
-            }
-            if luma < g_min {
-                g_min = luma;
-            }
-            if luma > g_max {
-                g_max = luma;
-            }
+            col_min[c] = col_min[c].min(luma);
+            col_max[c] = col_max[c].max(luma);
+            g_min = g_min.min(luma);
+            g_max = g_max.max(luma);
             px += dx;
             py += dy;
         }
@@ -2071,7 +1565,7 @@ fn trim_strip_horizontal(img: ImageRef<'_>, strip: &Strip) -> Strip {
 
     let span = g_max.saturating_sub(g_min);
     if span < 35 {
-        return strip.clone();
+        return Cow::Borrowed(strip);
     }
     let mid_luma = ((g_min as u16 + g_max as u16) / 2) as u8;
     let mut light_cols = 0usize;
@@ -2083,37 +1577,40 @@ fn trim_strip_horizontal(img: ImageRef<'_>, strip: &Strip) -> Strip {
     let dark_on_light = light_cols * 2 >= ns;
     let delta = ((span as f32 * 0.12).clamp(12.0, 30.0)) as u8;
 
-    let (first_c, last_c) = if dark_on_light {
-        let mut sorted = col_max[..ns].to_vec();
-        let p85 = (ns * 85 / 100).min(ns - 1);
-        let bg = *sorted.select_nth_unstable(p85).1;
-        let thr = bg.saturating_sub(delta);
-        let f = (0..ns).find(|&c| col_min[c] < thr);
-        let l = (0..ns).rev().find(|&c| col_min[c] < thr);
-        match (f, l) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return strip.clone(),
-        }
+    let (cols, thr) = if dark_on_light {
+        let bg = *col_max[..ns].select_nth_unstable(ns * 85 / 100).1;
+        (&col_min[..ns], bg.saturating_sub(delta))
     } else {
-        let mut sorted = col_min[..ns].to_vec();
-        let p15 = (ns * 15 / 100).min(ns - 1);
-        let bg = *sorted.select_nth_unstable(p15).1;
-        let thr = bg.saturating_add(delta);
-        let f = (0..ns).find(|&c| col_max[c] > thr);
-        let l = (0..ns).rev().find(|&c| col_max[c] > thr);
-        match (f, l) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return strip.clone(),
-        }
+        let bg = *col_min[..ns].select_nth_unstable(ns * 15 / 100).1;
+        (&col_max[..ns], bg.saturating_add(delta))
     };
+    let ink = |&v: &u8| if dark_on_light { v < thr } else { v > thr };
+    let Some(first_c) = cols.iter().position(ink) else { return Cow::Borrowed(strip) };
+    let last_c = cols.iter().rposition(ink).unwrap();
 
     let pad_s = (0.45 * thick / len).max(6.0 / len);
     let s0 = (first_c as f32 / ns as f32 - pad_s).clamp(0.0, 1.0);
     let s1 = ((last_c + 1) as f32 / ns as f32 + pad_s).clamp(0.0, 1.0);
     if (s1 - s0) >= 0.90 || (s1 - s0) * len < thick {
-        return strip.clone();
+        return Cow::Borrowed(strip);
     }
-    Strip::from_quad(strip.sub(s0, s1))
+    // Samples can miss thin punctuation and faint ink. Only discard uniform
+    // margins, including the pixels touched by bilinear interpolation.
+    for (a, b) in [(0.0, s0), (s1, 1.0)] {
+        if a == b {
+            continue;
+        }
+        let r = strip.sub(a, b).bounds();
+        let x0 = ((r.x - 0.5) as u32).min(max_x);
+        let y0 = ((r.y - 0.5) as u32).min(max_y);
+        let x1 = ((r.right() + 0.5).ceil() as u32).min(img.width());
+        let y1 = ((r.bottom() + 0.5).ceil() as u32).min(img.height());
+        let paper = img.rgb(x0, y0);
+        if (y0..y1).any(|y| (x0..x1).any(|x| img.rgb(x, y) != paper)) {
+            return Cow::Borrowed(strip);
+        }
+    }
+    Cow::Owned(Strip::from_quad(strip.sub(s0, s1)))
 }
 
 /// Crop a single text strip into a normalized BGR `[3, REC_H, bw]` buffer.
@@ -2156,13 +1653,11 @@ fn crop_strip_to_chw(img: ImageRef<'_>, q: &Strip, wi: usize, bw: usize) -> Vec<
             let samples_x = (wi * k) as f32;
             let inv_sx = 1.0 / samples_x;
             let scale = INV_127_5 / (k * k) as f32;
-            let mut acc_b = vec![0f32; wi];
-            let mut acc_g = vec![0f32; wi];
-            let mut acc_r = vec![0f32; wi];
             for v in 0..REC_H {
-                acc_b.fill(0.0);
-                acc_g.fill(0.0);
-                acc_r.fill(0.0);
+                let row_off = v * bw;
+                let b_row = &mut b_plane[row_off..row_off + wi];
+                let g_row = &mut g_plane[row_off..row_off + wi];
+                let r_row = &mut r_plane[row_off..row_off + wi];
                 for sy in 0..k {
                     let t = (v as f32 + (sy as f32 + 0.5) / k as f32) / REC_H as f32;
                     let p0 = tl.lerp(bl, t);
@@ -2181,19 +1676,15 @@ fn crop_strip_to_chw(img: ImageRef<'_>, q: &Strip, wi: usize, bw: usize) -> Vec<
                             px += dx;
                             py += dy;
                         }
-                        acc_r[u] += sr;
-                        acc_g[u] += sg;
-                        acc_b[u] += sb;
+                        r_row[u] += sr;
+                        g_row[u] += sg;
+                        b_row[u] += sb;
                     }
                 }
-                let row_off = v * bw;
-                let b_row = &mut b_plane[row_off..row_off + wi];
-                let g_row = &mut g_plane[row_off..row_off + wi];
-                let r_row = &mut r_plane[row_off..row_off + wi];
                 for u in 0..wi {
-                    b_row[u] = acc_b[u] * scale - 1.0;
-                    g_row[u] = acc_g[u] * scale - 1.0;
-                    r_row[u] = acc_r[u] * scale - 1.0;
+                    b_row[u] = b_row[u] * scale - 1.0;
+                    g_row[u] = g_row[u] * scale - 1.0;
+                    r_row[u] = r_row[u] * scale - 1.0;
                 }
             }
         }
@@ -2273,20 +1764,18 @@ fn lazy_exact_softmax_max(row: &[f32], max_v: f32) -> f32 {
 /// Per-worker reusable scratch for tiled CTC head GEMM.
 #[derive(Default)]
 struct RecScratch {
-    a_buf: Vec<f32>,
+    a_buf: Vec<MaybeUninit<f32>>,
     logits: Vec<MaybeUninit<f32>>,
 }
 
 /// Run recognition on a single line (`B = 1`), using the externalized prepacked CTC head when
 /// available and falling back to full model execution otherwise.
-#[allow(clippy::too_many_arguments)]
 fn read_one_line(
     rec: &Recognizer,
     img: ImageRef<'_>,
     strip: &Strip,
     wi: usize,
     run_opt: Option<RunOptions>,
-    #[cfg(not(target_arch = "wasm32"))] gemm_pool: Option<&ThreadPool>,
     gemm: &GemmExecutor<f32>,
     scratch: &mut RecScratch,
 ) -> Result<Option<RawLine>, OcrError> {
@@ -2297,89 +1786,36 @@ fn read_one_line(
     if let Some(head) = &rec.ctc_head {
         let [out] = rec.model.run_n(vec![(head.input_id, input.into())], [head.hidden_id], run_opt).map_err(model_err)?;
         let hidden: NdTensor<f32, 3> = out.try_into().map_err(|_| OcrError::Model("recognition hidden output".into()))?;
-        let k_dim = head.in_dim;
-        // Materialize contiguous `[T, K]` so `rten-gemm` reads `A` directly without strided packing.
-        let tlen = if head.transposed {
-            let [b, k, t] = hidden.shape();
-            if b != 1 || k != k_dim {
-                return Err(OcrError::Model(format!("{}: unexpected hidden shape [{b}, {k}, {t}]", rec.name)));
-            }
-            scratch.a_buf.resize(t * k_dim, 0.0);
-            if let Some(src) = hidden.data() {
-                for ki in 0..k_dim {
-                    let row = &src[ki * t..(ki + 1) * t];
-                    for (ti, &val) in row.iter().enumerate() {
-                        scratch.a_buf[ti * k_dim + ki] = val;
-                    }
-                }
-            } else {
-                for ti in 0..t {
-                    for ki in 0..k_dim {
-                        scratch.a_buf[ti * k_dim + ki] = hidden[[0, ki, ti]];
-                    }
-                }
-            }
-            t
-        } else {
-            let [b, t, k] = hidden.shape();
-            if b != 1 || k != k_dim {
-                return Err(OcrError::Model(format!("{}: unexpected hidden shape [{b}, {t}, {k}]", rec.name)));
-            }
-            scratch.a_buf.clear();
-            if let Some(src) = hidden.data() {
-                scratch.a_buf.extend_from_slice(src);
-            } else {
-                scratch.a_buf.extend(hidden.iter().copied());
-            }
-            t
-        };
-        let clen = head.num_classes;
+        let view = if head.transposed { hidden.permuted([0, 2, 1]) } else { hidden.view() };
+        let [batch, tlen, k] = view.shape();
+        if batch != 1 || k != head.packed_w.rows() {
+            return Err(OcrError::Model(format!("{}: unexpected hidden shape {:?}", rec.name, hidden.shape())));
+        }
+        let data = view.data().unwrap_or_else(|| {
+            scratch.a_buf.resize(view.len(), MaybeUninit::uninit());
+            view.copy_into_slice(&mut scratch.a_buf)
+        });
+        let a = NdTensorView::from_data([tlen, k], data);
+        let clen = head.packed_w.cols();
         let step = bw as f32 / tlen.max(1) as f32 / wi as f32;
-        let needed_max = CTC_TILE_T.min(tlen) * clen;
-        if scratch.logits.len() < needed_max {
-            scratch.logits.resize(needed_max, MaybeUninit::uninit());
-        }
-        let a_view = NdTensorView::from_data([tlen, k_dim], &scratch.a_buf[..tlen * k_dim]);
-        let mut chars: Vec<(usize, f32, f32)> = Vec::new();
-        let mut prev = 0usize;
-        let mut run_tiles = || -> Result<(), OcrError> {
-            let mut t0 = 0usize;
-            while t0 < tlen {
-                let t1 = (t0 + CTC_TILE_T).min(tlen);
-                let m = t1 - t0;
-                let a_tile = a_view.slice((t0..t1, ..));
-                let logits = gemm
-                    .gemm_uninit(
-                        &mut scratch.logits[..m * clen],
-                        GemmInputA::Unpacked(a_tile),
-                        GemmInputB::Packed(&head.packed_w),
-                        GemmUninitOptions { bias: head.bias.as_deref().map(BiasVector::Row), ..Default::default() },
-                    )
-                    .map_err(model_err)?;
-                for r in 0..m {
-                    let row = &logits[r * clen..(r + 1) * clen];
-                    let (c, max_v) = argmax_f32(row);
-                    if c != 0 && c != prev {
-                        let p = lazy_exact_softmax_max(row, max_v);
-                        chars.push((c, ((t0 + r) as f32 + 0.5) * step, p));
-                    }
-                    prev = c;
+        scratch.logits.resize(CTC_TILE_T.min(tlen) * clen, MaybeUninit::uninit());
+        let mut chars = Vec::new();
+        let mut prev = 0;
+        for start in (0..tlen).step_by(CTC_TILE_T) {
+            let end = (start + CTC_TILE_T).min(tlen);
+            let logits = gemm.gemm_uninit(
+                &mut scratch.logits[..(end - start) * clen],
+                GemmInputA::Unpacked(a.slice((start..end, ..))),
+                GemmInputB::Packed(&head.packed_w),
+                GemmUninitOptions { bias: head.bias.as_deref().map(BiasVector::Row), ..Default::default() },
+            ).map_err(model_err)?;
+            for (i, row) in logits.chunks_exact(clen).enumerate() {
+                let (c, max_v) = argmax_f32(row);
+                if c != 0 && c != prev {
+                    chars.push((c, ((start + i) as f32 + 0.5) * step, lazy_exact_softmax_max(row, max_v)));
                 }
-                t0 = t1;
+                prev = c;
             }
-            Ok(())
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(pool) = gemm_pool {
-                pool.run(run_tiles)?;
-            } else {
-                run_tiles()?;
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            run_tiles()?;
         }
         return Ok(decode_chars(rec, chars, clen, strip));
     }
@@ -2390,21 +1826,24 @@ fn read_one_line(
     if clen != rec.chars.len() {
         return Err(OcrError::Model(format!("{}: {} classes but {} characters", rec.name, clen, rec.chars.len())));
     }
-    let flat: std::borrow::Cow<'_, [f32]> = match out.data() {
-        Some(slice) => std::borrow::Cow::Borrowed(slice),
-        None => std::borrow::Cow::Owned(out.iter().copied().collect()),
-    };
     let step = bw as f32 / tlen.max(1) as f32 / wi as f32;
-    Ok(decode_line(rec, &flat, tlen, clen, step, strip))
+    Ok(decode_line(rec, &out.into_data(), tlen, clen, step, strip))
 }
 
-fn prepare_strips_and_order(img: ImageRef<'_>, boxes: &[(Strip, f32)]) -> (Vec<Strip>, Vec<usize>, Vec<usize>) {
-    let strips: Vec<Strip> = boxes.iter().map(|(q, _)| trim_strip_horizontal(img, q)).collect();
-    let widths: Vec<usize> = strips.iter().map(strip_rec_width).collect();
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
-    // LPT (descending width): long lines start first so short lines fill the tail without stragglers.
-    order.sort_by(|&a, &b| widths[b].cmp(&widths[a]));
-    (strips, widths, order)
+struct LineInput<'a> {
+    index: usize,
+    strip: Cow<'a, Strip>,
+    width: usize,
+}
+
+fn prepare_lines<'a>(img: ImageRef<'_>, boxes: &'a [(Strip, f32)]) -> Vec<LineInput<'a>> {
+    let mut lines: Vec<_> = boxes.iter().enumerate().map(|(index, (q, _))| {
+        let strip = trim_strip_horizontal(img, q);
+        LineInput { index, width: strip_rec_width(&strip), strip }
+    }).collect();
+    // Start long lines first so short lines fill the tail without stragglers.
+    lines.sort_by_key(|l| std::cmp::Reverse(l.width));
+    lines
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2412,15 +1851,13 @@ type WorkerLines = Result<Vec<(usize, Option<RawLine>)>, OcrError>;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_lines_parallel(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], pools: &[Arc<ThreadPool>], cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
-    let (strips, widths, order) = prepare_strips_and_order(img, boxes);
+    let lines = prepare_lines(img, boxes);
     let next = AtomicUsize::new(0);
     let per_worker: Vec<WorkerLines> = std::thread::scope(|scope| {
         let handles: Vec<_> = pools
             .iter()
             .map(|pool| {
-                let strips = &strips;
-                let widths = &widths;
-                let order = &order;
+                let lines = &lines;
                 let next = &next;
                 scope.spawn(move || {
                     // Run the entire worker loop inside its dedicated 1-thread rten pool so
@@ -2434,12 +1871,9 @@ fn read_lines_parallel(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32
                         loop {
                             cancel.check()?;
                             let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= order.len() {
-                                break;
-                            }
-                            let i = order[idx];
-                            let line = read_one_line(rec, img, &strips[i], widths[i], run_opt.clone(), None, &gemm, &mut scratch)?;
-                            local.push((i, line));
+                            let Some(input) = lines.get(idx) else { break };
+                            let line = read_one_line(rec, img, &input.strip, input.width, run_opt.clone(), &gemm, &mut scratch)?;
+                            local.push((input.index, line));
                         }
                         Ok(local)
                     })
@@ -2462,40 +1896,35 @@ fn read_lines_seq(
     img: ImageRef<'_>,
     boxes: &[(Strip, f32)],
     run: Option<RunOptions>,
-    #[cfg(not(target_arch = "wasm32"))] gemm_pool: Option<&ThreadPool>,
     cancel: &CancelToken,
 ) -> Result<Vec<RawLine>, OcrError> {
-    let (strips, widths, order) = prepare_strips_and_order(img, boxes);
-    let gemm = GemmExecutor::<f32>::new();
-    let mut scratch = RecScratch::default();
-    let mut results: Vec<Option<RawLine>> = (0..boxes.len()).map(|_| None).collect();
-    for i in order {
-        cancel.check()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let line = read_one_line(rec, img, &strips[i], widths[i], run.clone(), gemm_pool, &gemm, &mut scratch)?;
-        #[cfg(target_arch = "wasm32")]
-        let line = read_one_line(rec, img, &strips[i], widths[i], run.clone(), &gemm, &mut scratch)?;
-        results[i] = line;
-    }
-    Ok(results.into_iter().flatten().collect())
+    run_pool(&run).run(|| {
+        let gemm = GemmExecutor::<f32>::new();
+        let mut scratch = RecScratch::default();
+        let mut results: Vec<Option<RawLine>> = (0..boxes.len()).map(|_| None).collect();
+        for input in prepare_lines(img, boxes) {
+            cancel.check()?;
+            results[input.index] = read_one_line(rec, img, &input.strip, input.width, run.clone(), &gemm, &mut scratch)?;
+        }
+        Ok(results.into_iter().flatten().collect())
+    })
 }
 
-/// Recognise each detected line.
-pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], _batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+/// Recognise each detected line, with at most `batch.max(1)` lines in flight.
+pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if run.is_none() && boxes.len() > 1 {
-        let n = rten::thread_pool().run(rayon::current_num_threads).min(boxes.len()).max(1);
+        let n = rten::thread_pool().run(rayon::current_num_threads).min(batch).min(boxes.len()).max(1);
         if n > 1 {
             let pools: Vec<Arc<ThreadPool>> = (0..n).map(|_| Arc::new(ThreadPool::with_num_threads(1))).collect();
             return read_lines_parallel(rec, img, boxes, &pools, cancel);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    return read_lines_seq(rec, img, boxes, run, None, cancel);
     #[cfg(target_arch = "wasm32")]
+    let _ = batch; // One line at a time in the browser worker.
     read_lines_seq(rec, img, boxes, run, cancel)
 }
 

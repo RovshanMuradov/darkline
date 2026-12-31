@@ -1,5 +1,17 @@
 use crate::OcrError;
 
+#[inline]
+pub(crate) fn opaque_rgb(px: &[u8]) -> [u8; 3] {
+    if px[3] == 255 {
+        [px[0], px[1], px[2]]
+    } else {
+        let a = px[3] as u32;
+        let white = 255 * (255 - a);
+        let f = |c: u8| ((c as u32 * a + white) / 255) as u8;
+        [f(px[0]), f(px[1]), f(px[2])]
+    }
+}
+
 /// A borrowed RGBA8 image (straight alpha; transparent pixels count as white).
 #[derive(Clone, Copy, Debug)]
 pub struct ImageRef<'a> {
@@ -69,14 +81,7 @@ impl<'a> ImageRef<'a> {
     #[inline]
     pub fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
         let o = y as usize * self.stride + x as usize * 4;
-        let p = &self.data[o..o + 4];
-        if p[3] == 255 {
-            [p[0], p[1], p[2]]
-        } else {
-            let a = p[3] as u32;
-            let f = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
-            [f(p[0]), f(p[1]), f(p[2])]
-        }
+        opaque_rgb(&self.data[o..o + 4])
     }
 
     /// Bilinear sample of RGB at a fractional position (pixel centres at +0.5).
@@ -101,37 +106,44 @@ impl<'a> ImageRef<'a> {
         let p10 = &self.data[r0 + ox1..r0 + ox1 + 4];
         let p01 = &self.data[r1 + ox0..r1 + ox0 + 4];
         let p11 = &self.data[r1 + ox1..r1 + ox1 + 4];
-        if (p00[3] & p10[3] & p01[3] & p11[3]) == 255 {
-            let w00 = itx * ity;
-            let w10 = tx * ity;
-            let w01 = itx * ty;
-            let w11 = tx * ty;
-            [
-                p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11,
-                p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11,
-                p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11,
-            ]
+        let pixels = [p00, p10, p01, p11];
+        let [c00, c10, c01, c11] = if (p00[3] & p10[3] & p01[3] & p11[3]) == 255 {
+            pixels.map(|p| [p[0], p[1], p[2]])
         } else {
-            let c00 = self.rgb(x0, y0);
-            let c10 = self.rgb(x1, y0);
-            let c01 = self.rgb(x0, y1);
-            let c11 = self.rgb(x1, y1);
-            let w00 = itx * ity;
-            let w10 = tx * ity;
-            let w01 = itx * ty;
-            let w11 = tx * ty;
-            [
-                c00[0] as f32 * w00 + c10[0] as f32 * w10 + c01[0] as f32 * w01 + c11[0] as f32 * w11,
-                c00[1] as f32 * w00 + c10[1] as f32 * w10 + c01[1] as f32 * w01 + c11[1] as f32 * w11,
-                c00[2] as f32 * w00 + c10[2] as f32 * w10 + c01[2] as f32 * w01 + c11[2] as f32 * w11,
-            ]
+            pixels.map(opaque_rgb)
+        };
+        let w00 = itx * ity;
+        let w10 = tx * ity;
+        let w01 = itx * ty;
+        let w11 = tx * ty;
+        std::array::from_fn(|i| {
+            c00[i] as f32 * w00 + c10[i] as f32 * w10 + c01[i] as f32 * w01 + c11[i] as f32 * w11
+        })
+    }
+
+    #[cfg(feature = "paddle")]
+    #[inline]
+    fn area_sum(&self, ox: usize, sx: f32, y0: u32, y1: u32) -> ([u32; 3], u32) {
+        let x0 = (ox as f32 * sx) as u32;
+        let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
+        let mut sum = [0u32; 3];
+        for y in y0..y1 {
+            let base = y as usize * self.stride;
+            let row = &self.data[base + x0 as usize * 4..base + x1 as usize * 4];
+            for px in row.as_chunks::<4>().0 {
+                let [r, g, b] = opaque_rgb(px);
+                sum[0] += r as u32;
+                sum[1] += g as u32;
+                sum[2] += b as u32;
+            }
         }
+        (sum, (x1 - x0) * (y1 - y0))
     }
 
     /// Fused resize + BGR CHW ImageNet normalization for PP-OCR detection.
     /// Avoids the intermediate `[u8; 3]` buffer and normalizes in one pass.
     #[cfg(feature = "paddle")]
-    pub(crate) fn resize_bgr_chw(&self, w: usize, h: usize, parallel: bool) -> Vec<f32> {
+    pub(crate) fn resize_bgr_chw(&self, w: usize, h: usize) -> Vec<f32> {
         use rayon::prelude::*;
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -157,33 +169,9 @@ impl<'a> ImageRef<'a> {
             if shrink {
                 let y0 = (oy as f32 * sy) as u32;
                 let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
-                let dy = y1 - y0;
                 for ox in 0..w {
-                    let x0 = (ox as f32 * sx) as u32;
-                    let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
-                    let mut acc_r = 0u32;
-                    let mut acc_g = 0u32;
-                    let mut acc_b = 0u32;
-                    let x0_off = x0 as usize * 4;
-                    let x1_off = x1 as usize * 4;
-                    for y in y0..y1 {
-                        let base = y as usize * self.stride;
-                        let row = &self.data[base + x0_off..base + x1_off];
-                        for px in row.as_chunks::<4>().0 {
-                            if px[3] == 255 {
-                                acc_r += px[0] as u32;
-                                acc_g += px[1] as u32;
-                                acc_b += px[2] as u32;
-                            } else {
-                                let a = px[3] as u32;
-                                let inv_a = 255 * (255 - a);
-                                acc_r += (px[0] as u32 * a + inv_a) / 255;
-                                acc_g += (px[1] as u32 * a + inv_a) / 255;
-                                acc_b += (px[2] as u32 * a + inv_a) / 255;
-                            }
-                        }
-                    }
-                    let inv_n = 1.0 / ((x1 - x0) * dy) as f32;
+                    let ([acc_r, acc_g, acc_b], n) = self.area_sum(ox, sx, y0, y1);
+                    let inv_n = 1.0 / n as f32;
                     b_row[ox] = (acc_b as f32 * inv_n) * SCALE[0] + BIAS[0];
                     g_row[ox] = (acc_g as f32 * inv_n) * SCALE[1] + BIAS[1];
                     r_row[ox] = (acc_r as f32 * inv_n) * SCALE[2] + BIAS[2];
@@ -199,21 +187,12 @@ impl<'a> ImageRef<'a> {
             }
         };
 
-        if parallel {
-            b_plane
-                .par_chunks_mut(w)
-                .zip(g_plane.par_chunks_mut(w))
-                .zip(r_plane.par_chunks_mut(w))
-                .enumerate()
-                .for_each(|(oy, ((b_row, g_row), r_row))| fill_row(oy, b_row, g_row, r_row));
-        } else {
-            b_plane
-                .chunks_mut(w)
-                .zip(g_plane.chunks_mut(w))
-                .zip(r_plane.chunks_mut(w))
-                .enumerate()
-                .for_each(|(oy, ((b_row, g_row), r_row))| fill_row(oy, b_row, g_row, r_row));
-        }
+        b_plane
+            .par_chunks_mut(w)
+            .zip(g_plane.par_chunks_mut(w))
+            .zip(r_plane.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(oy, ((b_row, g_row), r_row))| fill_row(oy, b_row, g_row, r_row));
         data
     }
 
@@ -225,26 +204,17 @@ impl<'a> ImageRef<'a> {
         let sy = self.height as f32 / h as f32;
         let mut out = vec![[0u8; 3]; w as usize * h as usize];
         out.par_chunks_mut(w as usize).enumerate().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                if sx > 1.0 || sy > 1.0 {
-                    let x0 = (ox as f32 * sx) as u32;
-                    let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
-                    let y0 = (oy as f32 * sy) as u32;
-                    let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
-                    let mut acc = [0u32; 3];
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let p = self.rgb(x, y);
-                            acc[0] += p[0] as u32;
-                            acc[1] += p[1] as u32;
-                            acc[2] += p[2] as u32;
-                        }
-                    }
-                    let n = (x1 - x0) * (y1 - y0);
-                    *px = [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8];
-                } else {
-                    let s = self.sample((ox as f32 + 0.5) * sx, (oy as f32 + 0.5) * sy);
-                    *px = [s[0] as u8, s[1] as u8, s[2] as u8];
+            if sx > 1.0 || sy > 1.0 {
+                let y0 = (oy as f32 * sy) as u32;
+                let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
+                for (ox, px) in row.iter_mut().enumerate() {
+                    let (sum, n) = self.area_sum(ox, sx, y0, y1);
+                    *px = sum.map(|v| (v / n) as u8);
+                }
+            } else {
+                let fy = (oy as f32 + 0.5) * sy;
+                for (ox, px) in row.iter_mut().enumerate() {
+                    *px = self.sample((ox as f32 + 0.5) * sx, fy).map(|v| v as u8);
                 }
             }
         });
@@ -405,16 +375,15 @@ impl GrayImage {
         let sigma = (mad * 1.4826).max(0.5);
         // Ink: 4 sigma from the paper and at least 6 levels.
         let thr = (4.0 * sigma).max(6.0);
-        let ink: Vec<bool> = diff.par_iter().map(|d| d.abs() > thr).collect();
+        let mut ink: Vec<bool> = diff.par_iter().map(|d| d.abs() > thr).collect();
         let mm = px_per_mm / 2.0; // half-resolution pixels per mm
         let mut marks = Vec::new();
-        let mut seen = vec![false; hw * hh];
         let mut stack = Vec::new();
         for start in 0..hw * hh {
-            if !ink[start] || seen[start] {
+            if !ink[start] {
                 continue;
             }
-            seen[start] = true;
+            ink[start] = false;
             stack.push(start);
             let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
             let (mut n, mut peak) = (0usize, 0f32);
@@ -432,8 +401,8 @@ impl GrayImage {
                         continue;
                     }
                     let j = ny as usize * hw + nx as usize;
-                    if ink[j] && !seen[j] {
-                        seen[j] = true;
+                    if ink[j] {
+                        ink[j] = false;
                         stack.push(j);
                     }
                 }
