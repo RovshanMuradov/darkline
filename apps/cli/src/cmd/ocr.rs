@@ -63,13 +63,32 @@ pub fn prepare(doc: &Document, pages: &[usize], mode: OcrMode, opts: &OcrOpts) -
     if mode == OcrMode::Off {
         return Ok(vec![None; pages.len()]);
     }
-    let engine = opts.engine()?;
+    if let Some(m) = &opts.models {
+        crate::confine::read(&m.to_string_lossy())?;
+    }
+    // Load the OCR engine on the first page that actually needs recognition: in Auto mode,
+    // native-text pages have no ocr_regions and would otherwise pay PP-OCR model load (or fail
+    // when models are absent), hash the file, write empty cache entries and evict cached text.
+    let engine = std::sync::OnceLock::<Result<OcrEngine, Fail>>::new();
+    let get_engine = || engine.get_or_init(|| opts.engine()).as_ref().map_err(Clone::clone);
     let params = OcrParams { force: mode == OcrMode::Force, dpi: opts.dpi };
     // The desktop app's cache folder: its id is spelled in one place (AGENTS.md, "Naming").
     let cache = if opts.no_cache { None } else { OcrCache::default_dir(crate::brand::BUNDLE_ID).map(|d| OcrCache::new(d, OcrCache::DEFAULT_MAX_BYTES)) };
-    par_map(pages, 4, |&p| doc.recognize_cached(p, &engine, params, cache.as_ref(), &CancelToken::new()).map(Some).map_err(Fail::from))
-        .into_iter()
-        .collect()
+    let empty = std::sync::Arc::new(OcrPage::default());
+    par_map(pages, 4, |&p| {
+        if mode == OcrMode::Auto {
+            if let Some(done) = doc.ocr_page(p) {
+                return Ok(Some(done));
+            }
+            if doc.ocr_regions(p)?.is_empty() {
+                return Ok(Some(empty.clone()));
+            }
+        }
+        let engine = get_engine()?;
+        doc.recognize_cached(p, engine, params, cache.as_ref(), &CancelToken::new()).map(Some).map_err(Fail::from)
+    })
+    .into_iter()
+    .collect()
 }
 
 #[derive(Args, Debug)]
