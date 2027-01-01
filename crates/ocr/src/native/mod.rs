@@ -1,7 +1,5 @@
 //! Native NHWC pure-Rust fused SIMD + inline ASM inference engine for PP-OCRv6 models.
-//!
-//! Handles `PP-OCRv6_small_det`, `PP-OCRv6_tiny_det`, `PP-OCRv6_small_rec`, and `PP-OCRv6_tiny_rec`
-//! natively with zero `rten` overhead; unrecognized ONNX graphs transparently fall back to `rten`.
+//! Unrecognized ONNX graphs transparently fall back to `rten`.
 
 pub(crate) mod blocks;
 pub(crate) mod conv;

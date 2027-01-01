@@ -94,36 +94,34 @@ fn yaml_char_dict(yml: &str) -> Vec<String> {
 type LoadModel = Box<dyn FnOnce() -> Result<Model, OcrError> + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>;
 type StandaloneModel = LazyLock<Result<Model, OcrError>, LoadModel>;
 
-enum Backend<N> {
-    Native(Box<N>, Option<Box<StandaloneModel>>),
-    Rten(Box<Model>),
+enum Backend<N> { Native(Box<N>, Option<Box<StandaloneModel>>), Rten(Box<Model>) }
+
+#[inline(never)]
+fn lazy_rten_model(name: &str, onnx: Vec<u8>) -> Box<StandaloneModel> {
+    if std::env::var_os("READER_OCR_TRACE").is_some() { eprintln!("paddle: {name} loaded in native"); }
+    // Only rten interprets explicit RunOptions (e.g. its private pool); PaddleEngine owns its pools.
+    let load: LoadModel = Box::new(move || Model::load(onnx).map_err(model_err));
+    Box::new(LazyLock::new(load))
+}
+
+#[inline(never)]
+fn load_rten_model(name: &str, onnx: Vec<u8>) -> Result<Box<Model>, OcrError> {
+    if std::env::var_os("READER_OCR_TRACE").is_some() { eprintln!("paddle: {name} loaded in rten"); }
+    Ok(Box::new(Model::load(onnx).map_err(model_err)?))
 }
 
 impl<N> Backend<N> {
     fn load(name: &str, onnx: Vec<u8>, native: Option<N>) -> Result<Self, OcrError> {
-        if std::env::var_os("READER_OCR_TRACE").is_some() {
-            let backend = if native.is_some() { "native" } else { "rten" };
-            eprintln!("paddle: {name} loaded in {backend}");
-        }
-        if let Some(model) = native {
-            // Only rten can interpret an explicit RunOptions (including its private thread pool).
-            // Standalone callers can supply one on any call. PaddleEngine owns its pools instead.
-            let load: LoadModel = Box::new(move || Model::load(onnx).map_err(model_err));
-            Ok(Self::Native(Box::new(model), Some(Box::new(LazyLock::new(load)))))
-        } else {
-            Ok(Self::Rten(Box::new(Model::load(onnx).map_err(model_err)?)))
+        match native {
+            Some(m) => Ok(Self::Native(Box::new(m), Some(lazy_rten_model(name, onnx)))),
+            None => Ok(Self::Rten(load_rten_model(name, onnx)?)),
         }
     }
-
-    fn attach(&mut self) {
-        if let Self::Native(_, standalone) = self {
-            *standalone = None;
-        }
-    }
-
+    fn attach(&mut self) { if let Self::Native(_, s) = self { *s = None; } }
+    #[cold] #[inline(never)]
     fn rten(&self) -> Result<&Model, OcrError> {
         match self {
-            Self::Rten(model) => Ok(model),
+            Self::Rten(m) => Ok(m),
             Self::Native(_, Some(lazy)) => LazyLock::force(lazy).as_ref().map_err(Clone::clone),
             Self::Native(_, None) => unreachable!("engine-owned native models use their own pool"),
         }
@@ -306,16 +304,9 @@ impl PaddleEngine {
         det.backend.attach();
         rec.backend.attach();
         PaddleEngine {
-            det,
-            rec,
-            fast: None,
-            extra: Vec::new(),
-            ori: None,
-            config: PaddleConfig::default(),
-            pool: OnceLock::new(),
-            native_pool: OnceLock::new(),
-            det_arena: Mutex::new(crate::native::DetArena::default()),
-            rec_arenas: Mutex::new(Vec::new()),
+            det, rec, fast: None, extra: Vec::new(), ori: None, config: PaddleConfig::default(),
+            pool: OnceLock::new(), native_pool: OnceLock::new(),
+            det_arena: Mutex::default(), rec_arenas: Mutex::default(),
         }
     }
 
@@ -398,22 +389,6 @@ impl PaddleEngine {
         #[cfg(not(target_arch = "wasm32"))]
         crate::native::pool::register_active_pool(arc);
         arc.as_ref()
-    }
-
-    fn checkout_rec_arena(&self) -> crate::native::RecArena {
-        self.rec_arenas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_default()
-    }
-
-    fn return_rec_arena(&self, mut arena: crate::native::RecArena) {
-        arena.trim_outliers();
-        let mut guard = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() < 2 {
-            guard.push(arena);
-        }
     }
 
     fn pick_rec<'a>(&'a self, default: &'a Recognizer, langs: &[String]) -> &'a Recognizer {
@@ -589,9 +564,11 @@ impl PaddleEngine {
     fn read_lines_internal(&self, rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
         match &rec.backend {
             Backend::Native(native, _) => {
-                let mut arena = self.checkout_rec_arena();
+                let mut arena = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
                 let res = read_lines_native(rec, native, img, boxes, self.config.rec_batch, self.native_pool(), &mut arena, cancel);
-                self.return_rec_arena(arena);
+                arena.trim_outliers();
+                let mut guard = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() < 2 { guard.push(arena); }
                 res
             }
             Backend::Rten(_) => read_lines(rec, img, boxes, self.config.rec_batch, self.run_options(), cancel),
@@ -699,18 +676,17 @@ impl Strip {
     }
 
     /// Fast-path accessor for straight 2-rib strips (`(top_left, bot_left, top_right, bot_right)`).
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn two_ribs(&self) -> Option<(Point, Point, Point, Point)> {
-        if self.ribs.len() == 2 && (self.cum[1] - self.cum[0]) >= 0.999_999 {
-            Some((self.ribs[0].0, self.ribs[0].1, self.ribs[1].0, self.ribs[1].1))
-        } else {
-            None
-        }
+        (self.ribs.len() == 2 && self.cum[1] - self.cum[0] >= 0.999_999)
+            .then(|| (self.ribs[0].0, self.ribs[0].1, self.ribs[1].0, self.ribs[1].1))
     }
 }
 
 /// Ribbon for a curved region: the band's centre and thickness in slices
 /// along the line, expanded by the unclip distance `d`.
+#[inline(never)]
 fn curved_strip(r: &Region, along: (f32, f32), len: f32, band: f32, d: f32, w: usize) -> Option<Strip> {
     let across = (-along.1, along.0);
     let n = ((len / (6.0 * band)).ceil() as usize).clamp(3, 24);
@@ -763,40 +739,20 @@ fn det_input_size(img: ImageRef<'_>, max_side: u32) -> Result<(usize, usize, f32
     Ok((nw, nh, w / nw as f32, h / nh as f32))
 }
 
-fn detect_page_lines(
-    det: &Detector,
-    img: ImageRef<'_>,
-    max_side: u32,
-    engine: Option<&PaddleEngine>,
-    run: Option<RunOptions>,
-) -> Result<Vec<(Strip, f32)>, OcrError> {
+fn detect_page_lines(det: &Detector, img: ImageRef<'_>, max_side: u32, engine: Option<&PaddleEngine>, run: Option<RunOptions>) -> Result<Vec<(Strip, f32)>, OcrError> {
     let (nw, nh, sx, sy) = det_input_size(img, max_side)?;
     let regions = match &det.backend {
         Backend::Native(native, _) if run.is_none() => {
             let local;
-            let (pool, arena_lock) = if let Some(engine) = engine {
-                (engine.native_pool(), &engine.det_arena)
-            } else {
-                local = (crate::native::EnginePool::new(crate::native::physical_cores()), Mutex::default());
-                (&local.0, &local.1)
+            let (pool, arena_lock) = match engine {
+                Some(e) => (e.native_pool(), &e.det_arena),
+                None => { local = (crate::native::EnginePool::new(crate::native::physical_cores()), Mutex::default()); (&local.0, &local.1) }
             };
             let mut arena = arena_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut active = std::mem::take(&mut arena.active);
-            let mut row_ext = std::mem::take(&mut arena.row_ext);
             let prob = native.run(pool, img, nh, nw, &mut arena);
-            let res = db_postprocess_with_buf(
-                prob,
-                nw,
-                nh,
-                det.thresh,
-                det.box_thresh,
-                det.unclip_ratio,
-                Some(pool),
-                &mut active,
-                &mut row_ext,
-            );
+            let res = db_postprocess_with_buf(prob, nw, nh, det.thresh, det.box_thresh, det.unclip_ratio, Some(pool), &mut active);
             arena.active = active;
-            arena.row_ext = row_ext;
             arena.trim_outliers();
             res
         }
@@ -805,14 +761,9 @@ fn detect_page_lines(
     Ok(regions.into_iter().map(|(q, s)| (q.map(|p| Point::new(p.x * sx, p.y * sy)), s)).collect())
 }
 
-fn detect_rten(
-    det: &Detector,
-    model: &Model,
-    img: ImageRef<'_>,
-    nw: usize,
-    nh: usize,
-    run: Option<RunOptions>,
-) -> Result<Vec<(Strip, f32)>, OcrError> {
+#[cold]
+#[inline(never)]
+fn detect_rten(det: &Detector, model: &Model, img: ImageRef<'_>, nw: usize, nh: usize, run: Option<RunOptions>) -> Result<Vec<(Strip, f32)>, OcrError> {
     let rgb = img.resize_rgb(nw as u32, nh as u32);
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -830,14 +781,11 @@ fn detect_rten(
     if prob.shape() != [1, 1, nh, nw] {
         return Err(OcrError::Model(format!("expected detection output [1, 1, {nh}, {nw}], got {:?}", prob.shape())));
     }
-    let contiguous;
-    let data = if let Some(slice) = prob.data() {
-        slice
-    } else {
-        contiguous = prob.iter().copied().collect::<Vec<_>>();
-        &contiguous
+    let data: std::borrow::Cow<'_, [f32]> = match prob.data() {
+        Some(slice) => std::borrow::Cow::Borrowed(slice),
+        None => std::borrow::Cow::Owned(prob.iter().copied().collect()),
     };
-    Ok(db_postprocess(data, nw, nh, det.thresh, det.box_thresh, det.unclip_ratio))
+    Ok(db_postprocess(&data, nw, nh, det.thresh, det.box_thresh, det.unclip_ratio))
 }
 
 /// Run text detection; returns line quads (text frame) and scores in image pixels.
@@ -944,68 +892,32 @@ impl Region {
     }
 }
 
-/// Compute the exact convex hull and minimum-area rectangle of a pixel set directly from
-/// per-row `[x_min(y), x_max(y)]` extremes. Because every horizontal line `Y = k` of the
-/// unit-pixel union achieves its min and max `x` at the row extremes of `k` or `k - 1`,
-/// the resulting convex hull is mathematically bit-for-bit identical to pushing all 4 corners
-/// of every edge pixel, with ~20x fewer points and zero neighbor checks or divisions.
-fn region_from_row_ext(
-    pixels: Vec<usize>,
-    row_ext: &mut [(u32, u32)],
-    y_min: usize,
-    y_max: usize,
-    pts: &mut Vec<(f32, f32)>,
-) -> Option<Region> {
-    if pixels.len() < 4 {
-        for slot in &mut row_ext[y_min..=y_max] {
-            *slot = (u32::MAX, 0);
-        }
-        return None;
-    }
+/// Compute convex hull and min-area rect directly from per-row `[x_min(y), x_max(y)]` extremes
+/// (mathematically identical to pushing all 4 corners of every edge pixel, with ~20x fewer points).
+#[inline(never)]
+fn region_from_row_ext(pixels: Vec<usize>, row_ext: &mut [(u32, u32)], y_min: usize, y_max: usize, pts: &mut Vec<(f32, f32)>) -> Option<Region> {
     pts.clear();
+    let keep = pixels.len() >= 4;
     for (dy, slot) in row_ext[y_min..=y_max].iter_mut().enumerate() {
-        let (lo, hi) = *slot;
-        if lo <= hi {
-            *slot = (u32::MAX, 0);
-            let y = (y_min + dy) as f32;
-            let x0 = lo as f32;
-            let x1 = (hi + 1) as f32;
-            pts.push((x0, y));
-            pts.push((x1, y));
-            pts.push((x0, y + 1.0));
-            pts.push((x1, y + 1.0));
+        let (lo, hi) = std::mem::replace(slot, (u32::MAX, 0));
+        if keep && lo <= hi {
+            let (y, x0, x1) = ((y_min + dy) as f32, lo as f32, (hi + 1) as f32);
+            pts.extend([(x0, y), (x1, y), (x0, y + 1.0), (x1, y + 1.0)]);
         }
     }
-    let hull = convex_hull(pts);
-    if hull.len() < 3 {
-        return None;
-    }
+    let hull = keep.then(|| convex_hull(pts)).filter(|h| h.len() >= 3)?;
     let (c, u, eu, ev) = min_area_rect(&hull);
     Some(Region { pixels, c, u, eu, ev })
 }
 
 pub(crate) fn region_from_pixels_fast(pixels: Vec<usize>, w: usize, row_ext: &mut [(u32, u32)], pts: &mut Vec<(f32, f32)>) -> Option<Region> {
-    if pixels.len() < 4 {
-        return None;
-    }
-    let mut y_min = usize::MAX;
-    let mut y_max = 0usize;
+    if pixels.len() < 4 { return None; }
+    let (mut y_min, mut y_max) = (usize::MAX, 0usize);
     for &i in &pixels {
-        let x = (i % w) as u32;
-        let y = i / w;
-        if y < y_min {
-            y_min = y;
-        }
-        if y > y_max {
-            y_max = y;
-        }
+        let (x, y) = ((i % w) as u32, i / w);
+        (y_min, y_max) = (y_min.min(y), y_max.max(y));
         let slot = &mut row_ext[y];
-        if x < slot.0 {
-            slot.0 = x;
-        }
-        if x > slot.1 {
-            slot.1 = x;
-        }
+        (slot.0, slot.1) = (slot.0.min(x), slot.1.max(x));
     }
     region_from_row_ext(pixels, row_ext, y_min, y_max, pts)
 }
@@ -1014,6 +926,7 @@ pub(crate) fn region_from_pixels_fast(pixels: Vec<usize>, w: usize, row_ext: &mu
 /// photos, tight leading). Cut it into slices along the line direction; in
 /// each slice the lines show up as separate runs across it. Pixels are then
 /// assigned to the nearest run, tracked from slice to slice.
+#[inline(never)]
 fn split_region(r: Region, w: usize, row_ext: &mut [(u32, u32)], pts: &mut Vec<(f32, f32)>) -> Vec<Region> {
     let (len, th) = r.dims();
     if r.pixels.len() < 50 || th < 6.0 {
@@ -1087,6 +1000,7 @@ fn split_region(r: Region, w: usize, row_ext: &mut [(u32, u32)], pts: &mut Vec<(
 }
 
 /// Exact scalar oracle for mean probability inside a convex quad `q0`.
+#[inline(never)]
 pub(crate) fn quad_mean_score_scalar(prob: &[f32], w: usize, h: usize, q0: &Quad) -> (f32, u32) {
     let b = q0.bounds();
     let (x0, y0) = (b.x.max(0.0) as usize, b.y.max(0.0) as usize);
@@ -1103,227 +1017,94 @@ pub(crate) fn quad_mean_score_scalar(prob: &[f32], w: usize, h: usize, q0: &Quad
     (if n > 0 { sum / n as f32 } else { 0.0 }, n)
 }
 
-/// Analytical scanline mean probability inside a convex quad `q0`: solves the 4 edge half-planes
-/// per row `y` for the contiguous interval `[rx_lo, rx_hi)`, refines both endpoints against
-/// `q0.contains`, and sums pixels in the original order. Reassociating even one row can
-/// move a score across the box threshold.
+struct QuadEdges { lo: [(f64, f64, f64); 4], n_lo: usize, hi: [(f64, f64, f64); 4], n_hi: usize }
+
+#[inline(never)]
+fn classify_quad_edges(p: &[Point; 4], sign: f64, tol: f64, y0: &mut usize, y1: &mut usize) -> QuadEdges {
+    let (mut lo, mut hi, mut n_lo, mut n_hi) = ([(0.0, 0.0, 0.0); 4], [(0.0, 0.0, 0.0); 4], 0, 0);
+    for i in 0..4 {
+        let (a, bp) = (p[i], p[(i + 1) & 3]);
+        let (ax, ay, dx, dy) = (a.x as f64, a.y as f64, (bp.x - a.x) as f64 * sign, (bp.y - a.y) as f64 * sign);
+        if dy.abs() < 1e-6 {
+            if dx > 0.0 { let yb = (ay - tol / dx - 0.5).floor(); if yb > *y0 as f64 { *y0 = (yb as usize).min(*y1); } }
+            else if dx < 0.0 { let yb = (ay - tol / dx - 0.5).ceil() + 1.0; if yb < *y1 as f64 { *y1 = (yb.max(0.0) as usize).max(*y0); } }
+        } else if dy > 0.0 { hi[n_hi] = (ax, ay, dx / dy); n_hi += 1; } else { lo[n_lo] = (ax, ay, dx / dy); n_lo += 1; }
+    }
+    QuadEdges { lo, n_lo, hi, n_hi }
+}
+
+/// Analytical scanline mean probability inside a convex quad `q0`: pre-classifies the 4 edge
+/// half-planes, solves `[rx_lo, rx_hi)`, refines endpoints against `q0.contains`, and sums in order.
+#[inline(never)]
 pub(crate) fn quad_mean_score(prob: &[f32], w: usize, h: usize, q0: &Quad) -> (f32, u32) {
     let b = q0.bounds();
-    let (x0, y0) = (b.x.max(0.0) as usize, b.y.max(0.0) as usize);
-    let (x1, y1) = ((b.right().ceil() as usize).min(w), (b.bottom().ceil() as usize).min(h));
-    if x0 >= x1 || y0 >= y1 {
-        return (0.0, 0);
-    }
-
-    // Determine quad winding from its centroid so all 4 interior half-planes satisfy
-    // `dx * (py - ay) - dy * (px - ax) >= 0`.
-    let center = q0.center();
-    let mut wind = 0.0f64;
-    for i in 0..4 {
-        let a = q0.0[i];
-        let bp = q0.0[(i + 1) % 4];
-        let c = (bp.x - a.x) as f64 * (center.y - a.y) as f64 - (bp.y - a.y) as f64 * (center.x - a.x) as f64;
-        if c.abs() > wind.abs() {
-            wind = c;
-        }
-    }
-    if wind.abs() < 1e-9 {
-        return quad_mean_score_scalar(prob, w, h, q0);
-    }
-    let sign = if wind > 0.0 { 1.0f64 } else { -1.0f64 };
-    let mut edges = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 4];
-    for (i, e) in edges.iter_mut().enumerate() {
-        let a = q0.0[i];
-        let bp = q0.0[(i + 1) % 4];
-        *e = (a.x as f64, a.y as f64, (bp.x - a.x) as f64 * sign, (bp.y - a.y) as f64 * sign);
-    }
-
-    let x0_f = x0 as f64;
-    let x1_f = x1 as f64;
-    let span_f = (x1 - x0) as f64;
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
-
+    let (x0, mut y0) = (b.x.max(0.0) as usize, b.y.max(0.0) as usize);
+    let (x1, mut y1) = ((b.right().ceil() as usize).min(w), (b.bottom().ceil() as usize).min(h));
+    if x0 >= x1 || y0 >= y1 { return (0.0, 0); }
+    let p = &q0.0;
+    let area2 = (p[2].x - p[0].x) as f64 * (p[3].y - p[1].y) as f64 - (p[2].y - p[0].y) as f64 * (p[3].x - p[1].x) as f64;
+    if area2.abs() < 1e-9 { return quad_mean_score_scalar(prob, w, h, q0); }
+    let tol = 1e-6 * (b.width as f64).max((x1 - x0) as f64) + 1e-3;
+    let QuadEdges { lo, n_lo, hi, n_hi } = classify_quad_edges(p, area2.signum(), tol, &mut y0, &mut y1);
+    let (mut sum, mut n) = (0.0f32, 0u32);
     for y in y0..y1 {
         let py_f = y as f32 + 0.5;
-        let py = py_f as f64;
-        let mut f_lo = x0_f;
-        let mut f_hi = x1_f;
-        let mut empty = false;
-
-        for &(ax, ay, dx, dy) in &edges {
-            let lhs_y = dx * (py - ay);
-            if dy.abs() < 1e-6 {
-                let tol = 1e-6 * span_f + 1e-3;
-                if lhs_y < -tol {
-                    empty = true;
-                    break;
-                }
-            } else {
-                let x_edge = ax + lhs_y / dy;
-                if dy > 0.0 {
-                    if x_edge < f_hi {
-                        f_hi = x_edge;
-                    }
-                } else if x_edge > f_lo {
-                    f_lo = x_edge;
-                }
-            }
-        }
-        if empty || f_lo > f_hi + 1.0 {
-            continue;
-        }
-
-        // Convert continuous `[f_lo, f_hi]` to integer column candidates padded by 1 px and
-        // refine both endpoints against `q0.contains` so the included pixel set is 100% identical.
-        let mut rx_lo = ((f_lo - 0.5).ceil() as isize - 1).clamp(x0 as isize, x1 as isize) as usize;
-        let mut rx_hi = ((f_hi - 0.5).floor() as isize + 2).clamp(x0 as isize, x1 as isize) as usize;
-        if rx_lo > rx_hi {
-            rx_lo = rx_hi;
-        }
-        while rx_lo > x0 && q0.contains(Point::new((rx_lo - 1) as f32 + 0.5, py_f)) {
-            rx_lo -= 1;
-        }
-        while rx_lo < rx_hi && !q0.contains(Point::new(rx_lo as f32 + 0.5, py_f)) {
-            rx_lo += 1;
-        }
-        while rx_hi < x1 && q0.contains(Point::new(rx_hi as f32 + 0.5, py_f)) {
-            rx_hi += 1;
-        }
-        while rx_hi > rx_lo && !q0.contains(Point::new((rx_hi - 1) as f32 + 0.5, py_f)) {
-            rx_hi -= 1;
-        }
-        if rx_lo < rx_hi {
-            let row_off = y * w;
-            for &p in &prob[row_off + rx_lo..row_off + rx_hi] {
-                sum += p;
-            }
-            n += (rx_hi - rx_lo) as u32;
-        }
+        let (py, mut f_lo, mut f_hi) = (py_f as f64, x0 as f64, x1 as f64);
+        for &(ax, ay, m) in &lo[..n_lo] { f_lo = f_lo.max(ax + (py - ay) * m); }
+        for &(ax, ay, m) in &hi[..n_hi] { f_hi = f_hi.min(ax + (py - ay) * m); }
+        if f_lo > f_hi + 1.0 { continue; }
+        let has = |x: usize| q0.contains(Point::new(x as f32 + 0.5, py_f));
+        let mut rx_hi = ((f_hi - 0.5).ceil().max(x0 as f64) as usize + 1).min(x1);
+        let mut rx_lo = ((f_lo - 0.5).floor().max(x0 as f64) as usize).min(rx_hi);
+        while rx_lo > x0 && has(rx_lo - 1) { rx_lo -= 1; }
+        while rx_lo < rx_hi && !has(rx_lo) { rx_lo += 1; }
+        while rx_hi < x1 && has(rx_hi) { rx_hi += 1; }
+        while rx_hi > rx_lo && !has(rx_hi - 1) { rx_hi -= 1; }
+        for &v in &prob[y * w + rx_lo..y * w + rx_hi] { sum += v; }
+        n += (rx_hi - rx_lo) as u32;
     }
-
     (if n > 0 { sum / n as f32 } else { 0.0 }, n)
 }
 
 pub(crate) fn db_postprocess(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip: f32) -> Vec<(Strip, f32)> {
-    let mut active = Vec::new();
-    let mut row_ext = Vec::new();
-    db_postprocess_with_buf(prob, w, h, thresh, box_thresh, unclip, None, &mut active, &mut row_ext)
+    db_postprocess_with_buf(prob, w, h, thresh, box_thresh, unclip, None, &mut Vec::new())
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn db_postprocess_with_buf(
-    prob: &[f32],
-    w: usize,
-    h: usize,
-    thresh: f32,
-    box_thresh: f32,
-    unclip: f32,
-    pool: Option<&crate::native::EnginePool>,
-    active: &mut Vec<u8>,
-    row_ext: &mut Vec<(u32, u32)>,
-) -> Vec<(Strip, f32)> {
+fn db_postprocess_with_buf(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip: f32, pool: Option<&crate::native::EnginePool>, active: &mut Vec<u8>) -> Vec<(Strip, f32)> {
     let n = w * h;
     assert_eq!(prob.len(), n);
+    if n == 0 { return Vec::new(); }
     active.resize(n, 0);
-    if let Some(p) = pool
-        && p.num_threads() > 1
-        && n >= 65536
-    {
-        let nt = p.num_threads();
-        let chunk = (n.div_ceil(nt * 2).div_ceil(64) * 64).max(16384);
-        let n_chunks = n.div_ceil(chunk);
-        let act_addr = active.as_mut_ptr() as usize;
-        p.par_for(n_chunks, |_tid, ci| {
-            let start = ci * chunk;
-            let len = (n - start).min(chunk);
-            let as_ = unsafe { std::slice::from_raw_parts_mut((act_addr as *mut u8).add(start), len) };
-            crate::simd_img::gt_mask_f32::<false, false>(&prob[start..start + len], thresh, as_);
-        });
-    } else {
-        crate::simd_img::gt_mask_f32::<false, false>(prob, thresh, active);
-    }
-    if row_ext.len() < h {
-        row_ext.resize(h, (u32::MAX, 0u32));
-    }
-    let mut regions = Vec::new();
-    let mut stack: Vec<(u32, u32)> = Vec::new();
-    let mut pixels = Vec::new();
-    let mut pts: Vec<(f32, f32)> = Vec::new();
-    let mut cursor = 0usize;
-    let act_ptr = active.as_mut_ptr();
+    let par_pool = pool.filter(|p| p.num_threads() > 1 && n >= 65_536);
+    let chunk = par_pool.map_or(n, |p| (n.div_ceil(p.num_threads() * 2).div_ceil(64) * 64).max(16_384));
+    let act_addr = active.as_mut_ptr() as usize;
+    crate::native::pool::par_or_single(par_pool, n.div_ceil(chunk), |_tid, ci| {
+        let (start, len) = (ci * chunk, (n - ci * chunk).min(chunk));
+        let dst = unsafe { std::slice::from_raw_parts_mut((act_addr as *mut u8).add(start), len) };
+        crate::simd_img::gt_mask_f32::<false, false>(&prob[start..start + len], thresh, dst);
+    });
+    let (mut row_ext, mut regions, mut stack, mut pixels, mut pts, mut cursor) = (vec![(u32::MAX, 0u32); h], Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0usize);
     loop {
         let start = crate::simd_img::find_next_nonzero_u8(active, cursor);
-        if start >= n {
-            break;
-        }
+        if start >= n { break; }
         cursor = start + 1;
-        unsafe { *act_ptr.add(start) = 0 };
-        let sx = (start % w) as u32;
-        let sy = (start / w) as u32;
-        stack.push((sx, sy));
-        let mut y_min = sy as usize;
-        let mut y_max = sy as usize;
-        while let Some((xu, yu)) = stack.pop() {
-            let x = xu as usize;
-            let y = yu as usize;
-            let i = y * w + x;
+        let (mut y_min, mut y_max) = (usize::MAX, 0usize);
+        crate::simd_img::flood_component_8(active, w, h, start, &mut stack, |x, y, i| {
             pixels.push(i);
-            if y < y_min {
-                y_min = y;
-            }
-            if y > y_max {
-                y_max = y;
-            }
+            (y_min, y_max) = (y_min.min(y), y_max.max(y));
             let slot = &mut row_ext[y];
-            if xu < slot.0 {
-                slot.0 = xu;
-            }
-            if xu > slot.1 {
-                slot.1 = xu;
-            }
-            if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-                // Interior fast path: 8 direct neighbor checks with zero bounds clamps.
-                unsafe {
-                    let row_up = i - w;
-                    let row_dn = i + w;
-                    if *act_ptr.add(row_up - 1) != 0 { *act_ptr.add(row_up - 1) = 0; stack.push((xu - 1, yu - 1)); }
-                    if *act_ptr.add(row_up) != 0 { *act_ptr.add(row_up) = 0; stack.push((xu, yu - 1)); }
-                    if *act_ptr.add(row_up + 1) != 0 { *act_ptr.add(row_up + 1) = 0; stack.push((xu + 1, yu - 1)); }
-                    if *act_ptr.add(i - 1) != 0 { *act_ptr.add(i - 1) = 0; stack.push((xu - 1, yu)); }
-                    if *act_ptr.add(i + 1) != 0 { *act_ptr.add(i + 1) = 0; stack.push((xu + 1, yu)); }
-                    if *act_ptr.add(row_dn - 1) != 0 { *act_ptr.add(row_dn - 1) = 0; stack.push((xu - 1, yu + 1)); }
-                    if *act_ptr.add(row_dn) != 0 { *act_ptr.add(row_dn) = 0; stack.push((xu, yu + 1)); }
-                    if *act_ptr.add(row_dn + 1) != 0 { *act_ptr.add(row_dn + 1) = 0; stack.push((xu + 1, yu + 1)); }
-                }
-            } else {
-                let y_lo = y.saturating_sub(1);
-                let y_hi = (y + 1).min(h - 1);
-                let x_lo = x.saturating_sub(1);
-                let x_hi = (x + 1).min(w - 1);
-                for ny in y_lo..=y_hi {
-                    let row_off = ny * w;
-                    let nyu = ny as u32;
-                    for nx in x_lo..=x_hi {
-                        let j = row_off + nx;
-                        if unsafe { *act_ptr.add(j) } != 0 {
-                            unsafe { *act_ptr.add(j) = 0 };
-                            stack.push((nx as u32, nyu));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(r) = region_from_row_ext(std::mem::take(&mut pixels), row_ext, y_min, y_max, &mut pts) {
+            (slot.0, slot.1) = (slot.0.min(x as u32), slot.1.max(x as u32));
+        });
+        if let Some(r) = region_from_row_ext(std::mem::take(&mut pixels), &mut row_ext, y_min, y_max, &mut pts) {
             regions.push(r);
         }
     }
-    let mut split_regions = Vec::with_capacity(regions.len());
-    for r in regions {
-        split_regions.extend(split_region(r, w, row_ext, &mut pts));
-    }
+    let mut split = Vec::with_capacity(regions.len());
+    for r in regions { split.extend(split_region(r, w, &mut row_ext, &mut pts)); }
     let mut out = Vec::new();
-    for r in split_regions {
+    for r in split {
         let Region { c, u, eu, ev, .. } = r;
         if eu.min(ev) < 2.0 {
             continue;
@@ -1406,40 +1187,25 @@ fn batch_by_width<'a>(order: &'a [usize], widths: &[usize], max_batch: usize) ->
     chunks
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn read_lines_native(
-    rec: &Recognizer,
-    native: &crate::native::NativeRecModel,
-    img: ImageRef<'_>,
-    boxes: &[(Strip, f32)],
-    batch: usize,
-    pool: &crate::native::EnginePool,
-    arena: &mut crate::native::RecArena,
-    cancel: &CancelToken,
-) -> Result<Vec<RawLine>, OcrError> {
-    if boxes.is_empty() {
-        return Ok(Vec::new());
-    }
+fn read_lines_native(rec: &Recognizer, native: &crate::native::NativeRecModel, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, pool: &crate::native::EnginePool, arena: &mut crate::native::RecArena, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+    if boxes.is_empty() { return Ok(Vec::new()); }
     cancel.check()?;
     let (widths, order) = line_widths(boxes);
     // Both models must see the same padding because it contributes to ReduceMean.
     let mut line_bws = vec![0; boxes.len()];
     for chunk in batch_by_width(&order, &widths, batch) {
         let bw = padded_width(widths[*chunk.last().unwrap()]);
-        for &i in chunk {
-            line_bws[i] = bw;
-        }
+        for &i in chunk { line_bws[i] = bw; }
     }
-
-    let page = native.recognize_page(pool, img, boxes, &widths, &line_bws, arena, cancel)?;
-
+    let page = native.recognize_page(pool, img, boxes, &widths, &line_bws, &order, arena, cancel)?;
     let mut out = Vec::with_capacity(boxes.len());
     for (i, ends) in page.offsets.windows(2).enumerate() {
         let range = ends[0]..ends[1];
         let step = line_bws[i] as f32 / range.len() as f32 / widths[i] as f32;
-        if let Some(line) = decode_line_tokens(rec, &page.classes[range.clone()], &page.probs[range], step, &boxes[i].0) {
-            out.push(line);
-        }
+        let tokens = page.classes[range.clone()].iter().zip(&page.probs[range]).map(|(&c, &p)| (c as usize, p));
+        if let Some(line) = decode_line_from(rec, tokens, rec.chars.len(), step, &boxes[i].0) { out.push(line); }
     }
     Ok(out)
 }
@@ -1524,34 +1290,20 @@ fn read_chunk(rec: &Recognizer, model: &Model, img: ImageRef<'_>, boxes: &[(Stri
         for (bi, &i) in chunk.iter().enumerate() {
             let probs = &flat[bi * tlen * clen..(bi + 1) * tlen * clen];
             let step = bw as f32 / tlen as f32 / widths[i] as f32;
-            results.push((i, decode_line(rec, probs, tlen, clen, step, &boxes[i].0)));
+            let tokens = probs.chunks_exact(clen).map(|row| {
+                row.iter().enumerate().fold((0, f32::MIN), |a, (k, &p)| if p > a.1 { (k, p) } else { a })
+            });
+            results.push((i, decode_line_from(rec, tokens, clen, step, &boxes[i].0)));
         }
     }
     Ok(results)
 }
 
-/// Greedy CTC decode from pre-computed per-timestep `(class, prob)` (native path).
-fn decode_line_tokens(rec: &Recognizer, classes: &[u32], probs: &[f32], step: f32, strip: &Strip) -> Option<RawLine> {
+/// Greedy CTC decode from per-timestep `(class, prob)` tokens into words along the line.
+fn decode_line_from(rec: &Recognizer, tokens: impl Iterator<Item = (usize, f32)>, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
     let mut chars: Vec<(usize, f32, f32)> = Vec::new();
     let mut prev = 0usize;
-    for (t, (&c, &p)) in classes.iter().zip(probs.iter()).enumerate() {
-        let c = c as usize;
-        if c != 0 && c != prev {
-            chars.push((c, (t as f32 + 0.5) * step, p));
-        }
-        prev = c;
-    }
-    finish_decoded_chars(rec, chars, rec.chars.len(), strip)
-}
-
-/// Greedy CTC decode into words with positions along the line.
-fn decode_line(rec: &Recognizer, probs: &[f32], tlen: usize, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
-    // (class, centre fraction along the line, prob)
-    let mut chars: Vec<(usize, f32, f32)> = Vec::new();
-    let mut prev = 0usize;
-    for t in 0..tlen {
-        let row = &probs[t * clen..(t + 1) * clen];
-        let (c, p) = row.iter().enumerate().fold((0, f32::MIN), |a, (i, &p)| if p > a.1 { (i, p) } else { a });
+    for (t, (c, p)) in tokens.enumerate() {
         if c != 0 && c != prev {
             chars.push((c, (t as f32 + 0.5) * step, p));
         }
@@ -1560,6 +1312,7 @@ fn decode_line(rec: &Recognizer, probs: &[f32], tlen: usize, clen: usize, step: 
     finish_decoded_chars(rec, chars, clen, strip)
 }
 
+#[inline(never)]
 fn finish_decoded_chars(rec: &Recognizer, chars: Vec<(usize, f32, f32)>, clen: usize, strip: &Strip) -> Option<RawLine> {
     let quad = strip.quad();
     let space = clen - 1;

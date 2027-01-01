@@ -21,73 +21,73 @@ pub struct PixelRect {
 // For box sums a <= 255*n and 1 <= n <= 32, (a * ceil(2^32 / n)) >> 32 equals floor(a / n).
 #[cfg(feature = "paddle")]
 const RECIP_LUT: [u64; 33] = {
-    let mut table = [0; 33];
-    let mut n = 1;
-    while n < table.len() {
-        table[n] = (1u64 << 32).div_ceil(n as u64);
-        n += 1;
-    }
-    table
+    let (mut t, mut n) = ([0; 33], 1);
+    while n < 33 { t[n] = (1u64 << 32).div_ceil(n as u64); n += 1; }
+    t
 };
+
+#[cfg(feature = "paddle")]
+#[inline]
+fn box_span(o: usize, scale: f32, lim: u32) -> (usize, usize) {
+    let a = ((o as f32 * scale) as u32).min(lim - 1);
+    (a as usize, (((o + 1) as f32 * scale).ceil() as u32).clamp(a + 1, lim) as usize)
+}
+
+#[cfg(feature = "paddle")]
+#[inline]
+fn up_coord(o: usize, scale: f32, lim: u32) -> (u32, u32, f32) {
+    let f = ((o as f32 + 0.5) * scale - 0.5).clamp(0.0, (lim - 1) as f32);
+    let a = (f as u32).min(lim - 1);
+    (a, (a + 1).min(lim - 1), f - a as f32)
+}
 
 /// Precomputed horizontal sampling plan for zero-`rgb` direct-resize stem execution.
 #[cfg(feature = "paddle")]
 pub(crate) enum ResizePlan {
     Down { sy: f32, x_bounds: Vec<(usize, usize)> },
-    Up { sy: f32, x: crate::simd_img::BilerpAxis },
+    Up { sy: f32, x0: Vec<u32>, x1: Vec<u32>, tx: Vec<f32> },
 }
 
 #[cfg(feature = "paddle")]
 impl ResizePlan {
     pub(crate) fn new(src_w: u32, src_h: u32, dst_w: usize, dst_h: usize) -> Self {
-        let sx = src_w as f32 / dst_w as f32;
-        let sy = src_h as f32 / dst_h as f32;
+        let (sx, sy) = (src_w as f32 / dst_w as f32, src_h as f32 / dst_h as f32);
         if sx > 1.0 || sy > 1.0 {
-            let x_bounds = (0..dst_w)
-                .map(|ox| {
-                    let x0 = ((ox as f32 * sx) as u32).min(src_w - 1);
-                    let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, src_w);
-                    (x0 as usize, x1 as usize)
-                })
-                .collect();
-            ResizePlan::Down { sy, x_bounds }
+            ResizePlan::Down { sy, x_bounds: (0..dst_w).map(|ox| box_span(ox, sx, src_w)).collect() }
         } else {
-            ResizePlan::Up { sy, x: crate::simd_img::BilerpAxis::new(dst_w, src_w as usize, sx) }
+            let (mut x0, mut x1, mut tx) = (Vec::with_capacity(dst_w), Vec::with_capacity(dst_w), Vec::with_capacity(dst_w));
+            for ox in 0..dst_w { let (a, b, t) = up_coord(ox, sx, src_w); x0.push(a); x1.push(b); tx.push(t); }
+            ResizePlan::Up { sy, x0, x1, tx }
         }
     }
 }
 
 #[cfg(feature = "paddle")]
 #[inline]
-fn div_box_u8(a0: u32, a1: u32, a2: u32, n: usize) -> [u8; 3] {
-    if n <= 32 {
-        let rc = RECIP_LUT[n];
-        [((a0 as u64 * rc) >> 32) as u8, ((a1 as u64 * rc) >> 32) as u8, ((a2 as u64 * rc) >> 32) as u8]
-    } else {
-        let nu = n as u32;
-        [(a0 / nu) as u8, (a1 / nu) as u8, (a2 / nu) as u8]
-    }
+fn div_box(a: [u32; 3], n: usize) -> [usize; 3] {
+    if n <= 32 { let rc = RECIP_LUT[n]; a.map(|v| (((v as u64 * rc) >> 32) as u8) as usize) }
+    else { let nu = n as u32; a.map(|v| ((v / nu) as u8) as usize) }
 }
 
-/// Run `f(start, end)` across `0..total` in parallel when an active pool is idle and `enable` is true.
-fn par_ranges(enable: bool, total: usize, min_chunk: usize, align: usize, f: impl Fn(usize, usize) + Sync) {
+// Function-pointer dispatch avoids emitting `FnOnce::call_once` vtable shims for `&dyn Fn`.
+#[inline(never)]
+fn par_ranges_raw(enable: bool, total: usize, min_chunk: usize, align: usize, func: fn(*const (), usize, usize), data: *const ()) {
     #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-    if enable
-        && let Some(pool) = crate::native::pool::active_pool()
-        && pool.num_threads() > 1
-    {
+    if enable && let Some(pool) = crate::native::pool::active_pool() && pool.num_threads() > 1 {
         let mut chunk = total.div_ceil(pool.num_threads() * 2).max(min_chunk);
-        if align > 1 {
-            chunk = chunk.div_ceil(align) * align;
-        }
-        pool.try_par_for(total.div_ceil(chunk), |_tid, ci| {
-            let start = ci * chunk;
-            f(start, (start + chunk).min(total));
-        });
+        if align > 1 { chunk = chunk.div_ceil(align) * align; }
+        let data_addr = data as usize;
+        pool.try_par_for(total.div_ceil(chunk), |_tid, ci| func(data_addr as *const (), ci * chunk, ((ci + 1) * chunk).min(total)));
         return;
     }
     let _ = (enable, min_chunk, align);
-    f(0, total);
+    func(data, 0, total);
+}
+
+#[inline]
+fn par_ranges<F: Fn(usize, usize) + Sync>(enable: bool, total: usize, min_chunk: usize, align: usize, f: F) {
+    fn call<F: Fn(usize, usize) + Sync>(d: *const (), a: usize, b: usize) { unsafe { (&*(d as *const F))(a, b) }; }
+    par_ranges_raw(enable, total, min_chunk, align, call::<F>, std::ptr::from_ref(&f).cast());
 }
 
 fn rgba_row_bytes(width: u32) -> Result<usize, OcrError> {
@@ -171,175 +171,117 @@ impl<'a> ImageRef<'a> {
         let y1 = (y0 + 1).min(self.height - 1);
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let omt_x = 1.0 - tx;
-        let omt_y = 1.0 - ty;
-        let o0 = y0 as usize * self.stride;
-        let o1 = y1 as usize * self.stride;
-        let x0b = x0 as usize * 4;
-        let x1b = x1 as usize * 4;
-        let d = self.data;
-        let a00 = d[o0 + x0b + 3];
-        let a10 = d[o0 + x1b + 3];
-        let a01 = d[o1 + x0b + 3];
-        let a11 = d[o1 + x1b + 3];
-        let (p00, p10, p01, p11) = if (a00 & a10 & a01 & a11) == 255 {
-            (
-                [d[o0 + x0b], d[o0 + x0b + 1], d[o0 + x0b + 2]],
-                [d[o0 + x1b], d[o0 + x1b + 1], d[o0 + x1b + 2]],
-                [d[o1 + x0b], d[o1 + x0b + 1], d[o1 + x0b + 2]],
-                [d[o1 + x1b], d[o1 + x1b + 1], d[o1 + x1b + 2]],
-            )
-        } else {
-            (self.rgb(x0, y0), self.rgb(x1, y0), self.rgb(x0, y1), self.rgb(x1, y1))
-        };
-        [
-            (p00[0] as f32 * omt_x + p10[0] as f32 * tx) * omt_y + (p01[0] as f32 * omt_x + p11[0] as f32 * tx) * ty,
-            (p00[1] as f32 * omt_x + p10[1] as f32 * tx) * omt_y + (p01[1] as f32 * omt_x + p11[1] as f32 * tx) * ty,
-            (p00[2] as f32 * omt_x + p10[2] as f32 * tx) * omt_y + (p01[2] as f32 * omt_x + p11[2] as f32 * tx) * ty,
-        ]
-    }
-
-    #[cfg(feature = "paddle")]
-    #[allow(clippy::too_many_arguments)]
-    fn resize_down_row(
-        &self,
-        sy: f32,
-        x_bounds: &[(usize, usize)],
-        oy: usize,
-        x0_out: usize,
-        x1_out: usize,
-        row_sum_scratch: &mut Vec<[u32; 4]>,
-        mut emit: impl FnMut(usize, [u8; 3]),
-    ) {
-        let y0 = ((oy as f32 * sy) as u32).min(self.height - 1);
-        let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
-        let (y0u, y1u, dy) = (y0 as usize, y1 as usize, (y1 - y0) as usize);
-        let (sx0, sx1) = (x_bounds[x0_out].0, x_bounds[x1_out - 1].1);
-        let src_span = sx1 - sx0;
-
-        let mut row_slices = [&[][..]; 8];
-        let all_opaque = dy <= 8 && (y0u..y1u).enumerate().all(|(ri, y)| {
-            let base = y * self.stride + sx0 * 4;
-            let s = &self.data[base..base + src_span * 4];
-            row_slices[ri] = s;
-            crate::simd_img::rgba_row_is_opaque(s, src_span)
-        });
-
-        if all_opaque {
-            row_sum_scratch.resize(src_span, [0u32; 4]);
-            let rsum = &mut row_sum_scratch[..src_span];
-            crate::simd_img::accumulate_rgba_rows_rgb(&row_slices[..dy], src_span, rsum);
-            for (i, &(bx0, bx1)) in x_bounds[x0_out..x1_out].iter().enumerate() {
-                let (mut a0, mut a1, mut a2) = (0u32, 0u32, 0u32);
-                for px in &rsum[(bx0 - sx0)..(bx1 - sx0)] {
-                    a0 += px[0];
-                    a1 += px[1];
-                    a2 += px[2];
-                }
-                emit(i, div_box_u8(a0, a1, a2, (bx1 - bx0) * dy));
-            }
-        } else {
-            for (i, &(bx0, bx1)) in x_bounds[x0_out..x1_out].iter().enumerate() {
-                let (mut a0, mut a1, mut a2) = (0u32, 0u32, 0u32);
-                for y in y0u..y1u {
-                    for x in bx0..bx1 {
-                        let [r, g, b] = self.rgb(x as u32, y as u32);
-                        a0 += r as u32;
-                        a1 += g as u32;
-                        a2 += b as u32;
-                    }
-                }
-                emit(i, div_box_u8(a0, a1, a2, (bx1 - bx0) * dy));
-            }
+        let p00 = self.rgb(x0, y0);
+        let p10 = self.rgb(x1, y0);
+        let p01 = self.rgb(x0, y1);
+        let p11 = self.rgb(x1, y1);
+        let mut out = [0f32; 3];
+        for c in 0..3 {
+            let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+            let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+            out[c] = top * (1.0 - ty) + bot * ty;
         }
+        out
     }
 
     #[cfg(feature = "paddle")]
-    fn resize_up_row_scalar(
-        &self,
-        x: &crate::simd_img::BilerpAxis,
-        (y0, y1, ty): (u32, u32, f32),
-        x0_out: usize,
-        x1_out: usize,
-        mut emit: impl FnMut(usize, [u8; 3]),
-    ) {
-        let omt_y = 1.0 - ty;
-        for (i, ox) in (x0_out..x1_out).enumerate() {
-            let (x0, x1, tx) = (x.x0s[ox], x.x1s[ox], x.txs[ox]);
-            let omt_x = 1.0 - tx;
-            let (p00, p10, p01, p11) = (self.rgb(x0, y0), self.rgb(x1, y0), self.rgb(x0, y1), self.rgb(x1, y1));
-            let mut px = [0u8; 3];
-            for c in 0..3 {
-                let top = p00[c] as f32 * omt_x + p10[c] as f32 * tx;
-                let bot = p01[c] as f32 * omt_x + p11[c] as f32 * tx;
-                px[c] = (top * omt_y + bot * ty) as u8;
+    #[cold] #[inline(never)]
+    fn resize_row_slow(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, dst: &mut [[u8; 3]]) {
+        match plan {
+            ResizePlan::Down { sy, x_bounds } => {
+                let (y0u, y1u) = box_span(oy, *sy, self.height);
+                for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[x0_out..x1_out]) {
+                    let mut a = [0u32; 3];
+                    for y in y0u..y1u {
+                        for x in bx0..bx1 { let p = self.rgb(x as u32, y as u32); for c in 0..3 { a[c] += p[c] as u32; } }
+                    }
+                    *out = div_box(a, (bx1 - bx0) * (y1u - y0u)).map(|v| v as u8);
+                }
             }
-            emit(i, px);
+            ResizePlan::Up { sy, x0, x1, tx } => {
+                let (y0, y1, ty) = up_coord(oy, *sy, self.height);
+                let omt_y = 1.0 - ty;
+                for (out, ox) in dst.iter_mut().zip(x0_out..x1_out) {
+                    let (txv, omt_x) = (tx[ox], 1.0 - tx[ox]);
+                    let (p00, p10, p01, p11) = (self.rgb(x0[ox], y0), self.rgb(x1[ox], y0), self.rgb(x0[ox], y1), self.rgb(x1[ox], y1));
+                    *out = std::array::from_fn(|c| ((p00[c] as f32 * omt_x + p10[c] as f32 * txv) * omt_y + (p01[c] as f32 * omt_x + p11[c] as f32 * txv) * ty) as u8);
+                }
+            }
         }
     }
 
     #[cfg(feature = "paddle")]
     #[inline]
-    fn up_y_coords(&self, sy: f32, oy: usize) -> (u32, u32, f32) {
-        let fy = ((oy as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let y0 = (fy as u32).min(self.height - 1);
-        (y0, (y0 + 1).min(self.height - 1), fy - y0 as f32)
+    fn box_avg(rsum: &[[u32; 4]], bx0: usize, bx1: usize, sx0: usize, dy: usize) -> [usize; 3] {
+        let mut a = [0u32; 3];
+        for px in &rsum[bx0 - sx0..bx1 - sx0] { for c in 0..3 { a[c] += px[c]; } }
+        div_box(a, (bx1 - bx0) * dy)
+    }
+
+    #[cfg(feature = "paddle")]
+    fn down_opaque_row<'s>(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
+        let ResizePlan::Down { sy, x_bounds } = plan else { return None };
+        let (y0u, y1u) = box_span(oy, *sy, self.height);
+        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[x0_out].0, x_bounds[x1_out - 1].1);
+        let span = sx1 - sx0;
+        if dy > 8 { return None; }
+        let mut rows = [&[][..]; 8];
+        for (ri, y) in (y0u..y1u).enumerate() { let b = y * self.stride + sx0 * 4; rows[ri] = &self.data[b..b + span * 4]; }
+        row_sum.resize(span, [0; 4]);
+        crate::simd_img::accumulate_rgba_rows_if_opaque(&rows[..dy], span, &mut row_sum[..span]).then_some((sx0, dy, &row_sum[..span]))
     }
 
     /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
     #[cfg(feature = "paddle")]
+    #[inline(never)]
     pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
         let (nw, nh) = (w as usize, h as usize);
         let mut out = vec![[0u8; 3]; nw.checked_mul(nh).expect("resize dimensions overflow")];
-        if out.is_empty() {
-            return out;
-        }
-        let plan = ResizePlan::new(self.width, self.height, nw, nh);
-        let mut row_sum = Vec::new();
-        for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
-            match &plan {
-                ResizePlan::Down { sy, x_bounds } => {
-                    self.resize_down_row(*sy, x_bounds, oy, 0, nw, &mut row_sum, |i, px| row[i] = px);
-                }
-                ResizePlan::Up { sy, x } => {
-                    self.resize_up_row_scalar(x, self.up_y_coords(*sy, oy), 0, nw, |i, px| row[i] = px);
+        if !out.is_empty() {
+            let (plan, mut row_sum) = (ResizePlan::new(self.width, self.height, nw, nh), Vec::new());
+            for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
+                if let (ResizePlan::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&plan, self.down_opaque_row(&plan, oy, 0, nw, &mut row_sum)) {
+                    for (dst, &(bx0, bx1)) in row.iter_mut().zip(x_bounds) { *dst = Self::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8); }
+                } else {
+                    self.resize_row_slow(&plan, oy, 0, nw, row);
                 }
             }
         }
         out
     }
 
-    /// Compute resized & ImageNet-BGR-LUT-normalized NHWC row slice `x0_out..x1_out` of row `oy`
-    /// directly from `ImageRef` into `out_bgr[(x1_out - x0_out) * 3]`, preserving bit-exact `as u8`
-    /// truncation before LUT lookup (zero intermediate full-image `rgb` buffer!).
+    /// Resized & ImageNet-BGR-LUT-normalized NHWC row slice `x0_out..x1_out` of row `oy`
+    /// directly from `ImageRef` (bit-exact `as u8` before LUT; zero intermediate `rgb` buffer).
     #[cfg(feature = "paddle")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resize_bgr_nhwc_row_range(
-        &self,
-        plan: &ResizePlan,
-        oy: usize,
-        x0_out: usize,
-        x1_out: usize,
-        lut: &[[f32; 256]; 3],
-        out_bgr: &mut [f32],
-        row_sum_scratch: &mut Vec<[u32; 4]>,
-    ) {
-        if x0_out >= x1_out {
-            return;
-        }
-        let write_bgr = |out: &mut [f32], i: usize, [r, g, b]: [u8; 3]| {
-            let d = i * 3;
-            out[d] = lut[0][b as usize];
-            out[d + 1] = lut[1][g as usize];
-            out[d + 2] = lut[2][r as usize];
-        };
+    #[inline(never)] #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resize_bgr_nhwc_row_range(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, lut: &[[f32; 256]; 3], out_bgr: &mut [f32], row_sum_scratch: &mut Vec<[u32; 4]>) {
+        if x0_out >= x1_out { return; }
         match plan {
-            ResizePlan::Down { sy, x_bounds } => {
-                self.resize_down_row(*sy, x_bounds, oy, x0_out, x1_out, row_sum_scratch, |i, px| write_bgr(out_bgr, i, px));
+            ResizePlan::Down { x_bounds, .. } => {
+                if let Some((sx0, dy, rsum)) = self.down_opaque_row(plan, oy, x0_out, x1_out, row_sum_scratch) {
+                    for (dst, &(bx0, bx1)) in out_bgr[..(x1_out - x0_out) * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[x0_out..x1_out]) {
+                        let [r, g, b] = Self::box_avg(rsum, bx0, bx1, sx0, dy);
+                        *dst = [lut[0][b], lut[1][g], lut[2][r]];
+                    }
+                    return;
+                }
             }
-            ResizePlan::Up { sy, x } => {
-                self.resize_up_row_scalar(x, self.up_y_coords(*sy, oy), x0_out, x1_out, |i, px| write_bgr(out_bgr, i, px));
+            ResizePlan::Up { sy, x0, x1, tx } => {
+                let (y0, y1, ty) = up_coord(oy, *sy, self.height);
+                if crate::simd_img::resize_up_rgba_to_bgr_if_opaque(
+                    self.row(y0), self.row(y1), &x0[x0_out..x1_out], &x1[x0_out..x1_out], &tx[x0_out..x1_out], ty, lut, out_bgr,
+                ) { return; }
             }
+        }
+        let (mut tmp, mut cx) = ([[0u8; 3]; 256], x0_out);
+        while cx < x1_out {
+            let len = (x1_out - cx).min(tmp.len());
+            self.resize_row_slow(plan, oy, cx, cx + len, &mut tmp[..len]);
+            let base = (cx - x0_out) * 3;
+            for (dst, &[r, g, b]) in out_bgr[base..base + len * 3].as_chunks_mut::<3>().0.iter_mut().zip(&tmp[..len]) {
+                *dst = [lut[0][b as usize], lut[1][g as usize], lut[2][r as usize]];
+            }
+            cx += len;
         }
     }
 
@@ -355,19 +297,10 @@ impl<'a> ImageRef<'a> {
     pub fn to_gray(&self) -> GrayImage {
         let (w, h) = (self.width as usize, self.height as usize);
         let mut data = vec![0u8; w * h];
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2");
         let dst_addr = data.as_mut_ptr() as usize;
         par_ranges(w * h >= 262_144, h, 32, 1, |y0, y1| {
             for y in y0..y1 {
-                let src_row = self.row(y as u32);
-                let dst_row = unsafe { std::slice::from_raw_parts_mut((dst_addr as *mut u8).add(y * w), w) };
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe { rgba_to_gray_row_avx2(src_row, dst_row) };
-                    continue;
-                }
-                rgba_to_gray_row_scalar(src_row, dst_row);
+                rgba_to_gray_row(self.row(y as u32), unsafe { std::slice::from_raw_parts_mut((dst_addr as *mut u8).add(y * w), w) });
             }
         });
         GrayImage { width: self.width, height: self.height, data }
@@ -461,64 +394,38 @@ impl GrayImage {
             return None;
         }
         // Halve the resolution (2x2 mean) fused per 16-row strip with 16x16 local background mean
-        // so `half` stays hot in L1d/L2 while computing `bg` (100% bit-exact!).
+        // so `half` stays hot in L1d/L2 while computing `bg` (100% bit-exact).
         let (hw, hh) = (w / 2, h / 2);
         const B: usize = 16;
         let (bw, bh) = (hw.div_ceil(B), hh.div_ceil(B));
         let total = hw * hh;
         let mut half = vec![0u8; total];
         let mut bg = vec![0f32; bw * bh];
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2");
-
-        let do_block_row = |by: usize, half_ptr: *mut u8, bg_ptr: *mut f32| {
-            let y0 = by * B;
-            let y1 = ((by + 1) * B).min(hh);
-            for y in y0..y1 {
-                let (r0, r1) = (&self.data[2 * y * w..2 * y * w + 2 * hw], &self.data[(2 * y + 1) * w..(2 * y + 1) * w + 2 * hw]);
-                let dst = unsafe { std::slice::from_raw_parts_mut(half_ptr.add(y * hw), hw) };
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe { downsample2x2_row_avx2(r0, r1, dst) };
-                    continue;
-                }
-                downsample2x2_row_scalar(r0, r1, dst);
-            }
-            let dy = y1 - y0;
-            for bx in 0..bw {
-                let x0 = bx * B;
-                let x1 = ((bx + 1) * B).min(hw);
-                let dx = x1 - x0;
-                let mut s = 0u32;
-                for y in y0..y1 {
-                    let slice = unsafe { std::slice::from_raw_parts(half_ptr.add(y * hw + x0), dx) };
-                    s += slice.iter().map(|&v| v as u32).sum::<u32>();
-                }
-                unsafe { *bg_ptr.add(by * bw + bx) = s as f32 / (dx * dy) as f32 };
-            }
-        };
-
         let can_par = total >= 131_072;
         let (half_addr, bg_addr) = (half.as_mut_ptr() as usize, bg.as_mut_ptr() as usize);
         par_ranges(can_par, bh, 2, 1, |by0, by1| {
             for by in by0..by1 {
-                do_block_row(by, half_addr as *mut u8, bg_addr as *mut f32);
+                let (y0, y1) = (by * B, ((by + 1) * B).min(hh));
+                for y in y0..y1 {
+                    let dst = unsafe { std::slice::from_raw_parts_mut((half_addr as *mut u8).add(y * hw), hw) };
+                    downsample2x2_row(&self.data[2 * y * w..2 * y * w + 2 * hw], &self.data[(2 * y + 1) * w..(2 * y + 1) * w + 2 * hw], dst);
+                }
+                for bx in 0..bw {
+                    let ((x0, x1), mut s) = ((bx * B, ((bx + 1) * B).min(hw)), 0u32);
+                    for y in y0..y1 { s += unsafe { std::slice::from_raw_parts((half_addr as *const u8).add(y * hw + x0), x1 - x0) }.iter().map(|&v| v as u32).sum::<u32>(); }
+                    unsafe { *(bg_addr as *mut f32).add(by * bw + bx) = s as f32 / ((x1 - x0) * (y1 - y0)) as f32 };
+                }
             }
         });
 
-        let x_axis = crate::simd_img::BilerpAxis::new(hw, bw, 1.0 / B as f32);
         let mut diff = vec![0f32; total];
         let diff_addr = diff.as_mut_ptr() as usize;
         par_ranges(can_par, hh, 16, 1, |ry0, ry1| {
             for y in ry0..ry1 {
                 let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-                let y0 = (fy as usize).min(bh - 1);
-                let y1 = (y0 + 1).min(bh - 1);
+                let (y0, y1) = ((fy as usize).min(bh - 1), ((fy as usize).min(bh - 1) + 1).min(bh - 1));
                 let drow = unsafe { std::slice::from_raw_parts_mut((diff_addr as *mut f32).add(y * hw), hw) };
-                crate::simd_img::marks_diff_row(
-                    &half[y * hw..(y + 1) * hw], &bg[y0 * bw..(y0 + 1) * bw], &bg[y1 * bw..(y1 + 1) * bw],
-                    &x_axis, fy - y0 as f32, drow,
-                );
+                crate::simd_img::marks_diff_row(&half[y * hw..(y + 1) * hw], &bg[y0 * bw..(y0 + 1) * bw], &bg[y1 * bw..(y1 + 1) * bw], fy - y0 as f32, drow);
             }
         });
         // Noise: median absolute deviation from the background, as a sigma.
@@ -531,12 +438,11 @@ impl GrayImage {
         let mut ink = vec![0u8; total];
         let ink_addr = ink.as_mut_ptr() as usize;
         par_ranges(can_par, total, 16_384, 16, |start, end| {
-            let i_slice = unsafe { std::slice::from_raw_parts_mut((ink_addr as *mut u8).add(start), end - start) };
-            crate::simd_img::gt_mask_f32::<true, true>(&diff[start..end], thr, i_slice);
+            crate::simd_img::gt_mask_f32::<true, true>(&diff[start..end], thr, unsafe { std::slice::from_raw_parts_mut((ink_addr as *mut u8).add(start), end - start) });
         });
         let mm = px_per_mm / 2.0; // half-resolution pixels per mm
         let mut marks = Vec::new();
-        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut stack = Vec::new();
         let edge = (hw as f32 * 0.02).max(2.0) as usize;
         let mut inner_count = 0usize;
         let mut idx = 0usize;
@@ -547,51 +453,16 @@ impl GrayImage {
             }
             let start = idx;
             idx += 1;
-            ink[start] = 0;
-            stack.push((start % hw, start / hw));
             let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
             let (mut n, mut peak) = (0usize, 0f32);
-            while let Some((x, y)) = stack.pop() {
-                let i = y * hw + x;
+            crate::simd_img::flood_component_8(&mut ink, hw, hh, start, &mut stack, |x, y, i| {
                 n += 1;
                 peak = peak.max(diff[i].abs());
                 x0 = x0.min(x);
                 x1 = x1.max(x);
                 y0 = y0.min(y);
                 y1 = y1.max(y);
-                if x > 0 && x + 1 < hw && y > 0 && y + 1 < hh {
-                    for &(nx, ny, j) in &[
-                        (x - 1, y - 1, i - hw - 1),
-                        (x, y - 1, i - hw),
-                        (x + 1, y - 1, i - hw + 1),
-                        (x - 1, y, i - 1),
-                        (x + 1, y, i + 1),
-                        (x - 1, y + 1, i + hw - 1),
-                        (x, y + 1, i + hw),
-                        (x + 1, y + 1, i + hw + 1),
-                    ] {
-                        if ink[j] != 0 {
-                            ink[j] = 0;
-                            stack.push((nx, ny));
-                        }
-                    }
-                } else {
-                    let ny0 = y.saturating_sub(1);
-                    let ny1 = (y + 1).min(hh - 1);
-                    let nx0 = x.saturating_sub(1);
-                    let nx1 = (x + 1).min(hw - 1);
-                    for ny in ny0..=ny1 {
-                        let row_off = ny * hw;
-                        for nx in nx0..=nx1 {
-                            let j = row_off + nx;
-                            if ink[j] != 0 {
-                                ink[j] = 0;
-                                stack.push((nx, ny));
-                            }
-                        }
-                    }
-                }
-            }
+            });
             let size = (x1 - x0 + 1).max(y1 - y0 + 1) as f32 / mm;
             // Smaller than 0.3 mm: dust and noise, never part of legible text.
             if size < 0.3 {
@@ -609,15 +480,9 @@ impl GrayImage {
             };
             // Every clause in `Marks::could_be_text` is monotone in non-margin marks: once any
             // single-mark or count threshold trips, `is_blank` is guaranteed `false`.
-            let done = if early_exit && !in_margin {
+            let done = early_exit && !in_margin && {
                 inner_count += 1;
-                let ms = mark.size();
-                inner_count >= 24
-                    || ms >= 25.0
-                    || (ms >= 0.8 && mark.contrast >= 20.0)
-                    || (ms >= 1.2 && mark.contrast >= 12.0)
-            } else {
-                false
+                inner_count >= 24 || mark.alone_could_be_text()
             };
             marks.push(mark);
             if done {
@@ -647,6 +512,11 @@ impl Mark {
     pub fn size(&self) -> f32 {
         (self.x1 - self.x0).max(self.y1 - self.y0)
     }
+
+    fn alone_could_be_text(&self) -> bool {
+        let s = self.size();
+        s >= 25.0 || (s >= 0.8 && self.contrast >= 20.0) || (s >= 1.2 && self.contrast >= 12.0)
+    }
 }
 
 /// The marks on an image (see GrayImage::marks).
@@ -673,20 +543,11 @@ impl Marks {
     /// left out: dust and specks under 0.8 mm, and lone marks fainter than 5%
     /// (under 1.2 mm: 8%), which on scans are paper stains.
     pub fn could_be_text(&self) -> bool {
-        let mut glyphs = Vec::new();
-        for (i, m) in self.marks.iter().filter(|m| !m.in_margin).enumerate() {
-            let size = m.size();
-            if i + 1 >= 24
-                || size >= 25.0
-                || (size >= 0.8 && m.contrast >= 20.0)
-                || (size >= 1.2 && m.contrast >= 12.0)
-            {
-                return true;
-            }
-            if size >= 0.6 && m.contrast >= 8.0 {
-                glyphs.push(m);
-            }
+        let inner: Vec<&Mark> = self.marks.iter().filter(|m| !m.in_margin).collect();
+        if inner.len() >= 24 || inner.iter().any(|m| m.alone_could_be_text()) {
+            return true;
         }
+        let glyphs: Vec<&&Mark> = inner.iter().filter(|m| m.size() >= 0.6 && m.contrast >= 8.0).collect();
         for (i, a) in glyphs.iter().enumerate() {
             for b in &glyphs[i + 1..] {
                 let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
@@ -726,91 +587,67 @@ impl GrayImage {
 
 // ---------- Bit-exact scalar + AVX2 image kernels ----------
 
+#[inline]
+fn rgba_to_gray_row(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") { unsafe { rgba_to_gray_row_avx2(src, dst) }; return; }
+    rgba_to_gray_row_scalar(src, dst);
+}
+
+#[inline(never)]
 pub(crate) fn rgba_to_gray_row_scalar(src: &[u8], dst: &mut [u8]) {
     for (x, out) in dst.iter_mut().enumerate() {
-        let o = x * 4;
-        let (r, g, b, a) = (src[o], src[o + 1], src[o + 2], src[o + 3]);
-        let (r, g, b) = if a == 255 {
-            (r as u32, g as u32, b as u32)
-        } else {
-            let a = a as u32;
-            let inv = 255 * (255 - a);
-            ((r as u32 * a + inv) / 255, (g as u32 * a + inv) / 255, (b as u32 * a + inv) / 255)
-        };
+        let (r, g, b, a) = (src[x * 4] as u32, src[x * 4 + 1] as u32, src[x * 4 + 2] as u32, src[x * 4 + 3] as u32);
+        let (r, g, b) = if a == 255 { (r, g, b) } else { let inv = 255 * (255 - a); ((r * a + inv) / 255, (g * a + inv) / 255, (b * a + inv) / 255) };
         *out = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[inline(never)] #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn rgba_to_gray_row_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::*;
-    let w = dst.len();
-    let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let mask_ff = _mm256_set1_epi32(0xff);
-    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
-    let c77 = _mm256_set1_epi32(77);
-    let c150 = _mm256_set1_epi32(150);
-    let c29 = _mm256_set1_epi32(29);
-
-    let mut x = 0usize;
+    let (w, sp, dp, mut x) = (dst.len(), src.as_ptr(), dst.as_mut_ptr(), 0usize);
+    let (mask_ff, alpha_mask) = (_mm256_set1_epi32(0xff), _mm256_set1_epi32(0xff00_0000u32 as i32));
+    let (c77, c150, c29) = (_mm256_set1_epi32(77), _mm256_set1_epi32(150), _mm256_set1_epi32(29));
     while x + 8 <= w {
         let px = unsafe { _mm256_loadu_si256(sp.add(x * 4) as *const __m256i) };
-        let a_eq = _mm256_cmpeq_epi32(_mm256_and_si256(px, alpha_mask), alpha_mask);
-        if _mm256_movemask_epi8(a_eq) == -1 {
-            let r = _mm256_and_si256(px, mask_ff);
-            let g = _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff);
-            let b = _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff);
-            let y = _mm256_add_epi32(
-                _mm256_add_epi32(_mm256_mullo_epi32(r, c77), _mm256_mullo_epi32(g, c150)),
-                _mm256_mullo_epi32(b, c29),
-            );
-            let y8 = _mm256_srli_epi32(y, 8);
-            unsafe { crate::simd_img::store_u32x8_as_u8x8(y8, dp.add(x)) };
-        } else {
-            rgba_to_gray_row_scalar(&src[x * 4..(x + 8) * 4], &mut dst[x..x + 8]);
-        }
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_and_si256(px, alpha_mask), alpha_mask)) == -1 {
+            let (r, g, b) = (_mm256_and_si256(px, mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff));
+            let y = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(r, c77), _mm256_mullo_epi32(g, c150)), _mm256_mullo_epi32(b, c29));
+            unsafe { crate::simd_img::store_u32x8_as_u8x8(_mm256_srli_epi32(y, 8), dp.add(x)) };
+        } else { rgba_to_gray_row_scalar(&src[x * 4..(x + 8) * 4], &mut dst[x..x + 8]); }
         x += 8;
     }
-    if x < w {
-        rgba_to_gray_row_scalar(&src[x * 4..w * 4], &mut dst[x..w]);
-    }
+    if x < w { rgba_to_gray_row_scalar(&src[x * 4..w * 4], &mut dst[x..w]); }
 }
 
+#[inline]
+fn downsample2x2_row(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") { unsafe { downsample2x2_row_avx2(r0, r1, dst) }; return; }
+    downsample2x2_row_scalar(r0, r1, dst);
+}
+
+#[inline(never)]
 pub(crate) fn downsample2x2_row_scalar(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
     for (x, out) in dst.iter_mut().enumerate() {
-        let s = r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32;
-        *out = (s >> 2) as u8;
+        *out = ((r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32) >> 2) as u8;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[inline(never)] #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn downsample2x2_row_avx2(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::*;
-    let hw = dst.len();
-    let p0 = r0.as_ptr();
-    let p1 = r1.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let ones = _mm256_set1_epi8(1);
-    let mut x = 0usize;
+    let (hw, p0, p1, dp, ones, mut x) = (dst.len(), r0.as_ptr(), r1.as_ptr(), dst.as_mut_ptr(), _mm256_set1_epi8(1), 0usize);
     while x + 16 <= hw {
-        let v0 = unsafe { _mm256_loadu_si256(p0.add(2 * x) as *const __m256i) };
-        let v1 = unsafe { _mm256_loadu_si256(p1.add(2 * x) as *const __m256i) };
-        // Adjacent unsigned byte pair sums in 16 x i16 (max 510)
-        let s0 = _mm256_maddubs_epi16(v0, ones);
-        let s1 = _mm256_maddubs_epi16(v1, ones);
-        // 2x2 sum >> 2 (max 1020 -> 255)
+        let s0 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p0.add(2 * x) as *const __m256i) }, ones);
+        let s1 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p1.add(2 * x) as *const __m256i) }, ones);
         let avg = _mm256_srli_epi16(_mm256_add_epi16(s0, s1), 2);
-        let packed = _mm256_packus_epi16(avg, avg);
-        let ordered = _mm256_permute4x64_epi64(packed, 0xD8);
-        unsafe {
-            _mm_storeu_si128(dp.add(x) as *mut __m128i, _mm256_castsi256_si128(ordered));
-        }
+        let ordered = _mm256_permute4x64_epi64(_mm256_packus_epi16(avg, avg), 0xD8);
+        unsafe { _mm_storeu_si128(dp.add(x) as *mut __m128i, _mm256_castsi256_si128(ordered)) };
         x += 16;
     }
-    if x < hw {
-        downsample2x2_row_scalar(&r0[2 * x..2 * hw], &r1[2 * x..2 * hw], &mut dst[x..hw]);
-    }
+    if x < hw { downsample2x2_row_scalar(&r0[2 * x..2 * hw], &r1[2 * x..2 * hw], &mut dst[x..hw]); }
 }
