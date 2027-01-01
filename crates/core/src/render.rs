@@ -1,7 +1,7 @@
 //! Render requests, bitmaps and cancellation.
 
 use crate::geom::{PixelRect, Size, Transform};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use vello_cpu::color::{AlphaColor, LinearSrgb, Oklab, Srgb};
 
@@ -578,18 +578,87 @@ impl Bitmap {
     }
 }
 
+type CancelHook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    hooks: Mutex<(u64, Vec<(u64, CancelHook)>)>,
+}
+
+/// Unregisters a hook attached by [`CancelToken::on_cancel_scoped`] when dropped.
+#[must_use = "dropping the guard unregisters the cancellation hook"]
+pub struct CancelGuard {
+    inner: Option<Arc<CancelInner>>,
+    id: u64,
+}
+
+impl std::fmt::Debug for CancelGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelGuard").field("active", &self.inner.is_some()).finish()
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let mut guard = inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.1.iter().position(|(id, _)| *id == self.id) {
+                let _ = guard.1.swap_remove(pos);
+            }
+        }
+    }
+}
+
 /// A flag a caller sets to stop work it no longer needs. Clone it freely.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<CancelInner>);
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken").field("cancelled", &self.is_cancelled()).finish()
+    }
+}
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        if !self.0.cancelled.swap(true, Ordering::SeqCst) {
+            let hooks = {
+                let mut guard = self.0.hooks.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut guard.1)
+            };
+            for (_, h) in hooks {
+                h();
+            }
+        }
     }
+
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Run `f` when this token is cancelled (immediately if already cancelled). Dropping the
+    /// returned guard unregisters the hook so reusing one token across many operations never
+    /// retains stale closures.
+    pub fn on_cancel_scoped(&self, f: impl FnOnce() + Send + 'static) -> CancelGuard {
+        if self.is_cancelled() {
+            f();
+            return CancelGuard { inner: None, id: 0 };
+        }
+        let mut guard = self.0.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.cancelled.load(Ordering::SeqCst) {
+            drop(guard);
+            f();
+            return CancelGuard { inner: None, id: 0 };
+        }
+        let id = guard.0;
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.push((id, Box::new(f)));
+        drop(guard);
+        CancelGuard { inner: Some(Arc::clone(&self.0)), id }
     }
 }

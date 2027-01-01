@@ -80,7 +80,6 @@ impl<'a> ImageRef<'a> {
     }
 
     /// Bilinear sample of RGB at a fractional position (pixel centres at +0.5).
-    #[cfg(feature = "paddle")]
     #[inline]
     pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         let fx = (x - 0.5).clamp(0.0, (self.width - 1) as f32);
@@ -104,35 +103,71 @@ impl<'a> ImageRef<'a> {
         out
     }
 
+    #[inline]
+    fn resize_rgb_pixel(&self, sx: f32, sy: f32, gx: u64, gy: u64) -> [u8; 3] {
+        if sx > 1.0 || sy > 1.0 {
+            let x0 = ((gx as f32 * sx) as u32).min(self.width - 1);
+            let x1 = ((((gx + 1) as f32 * sx).ceil()) as u32).clamp(x0 + 1, self.width);
+            let y0 = ((gy as f32 * sy) as u32).min(self.height - 1);
+            let y1 = ((((gy + 1) as f32 * sy).ceil()) as u32).clamp(y0 + 1, self.height);
+            let mut acc = [0u64; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = self.rgb(x, y);
+                    acc[0] += p[0] as u64;
+                    acc[1] += p[1] as u64;
+                    acc[2] += p[2] as u64;
+                }
+            }
+            let n = (x1 - x0) as u64 * (y1 - y0) as u64;
+            [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8]
+        } else {
+            let s = self.sample((gx as f32 + 0.5) * sx, (gy as f32 + 0.5) * sy);
+            [s[0] as u8, s[1] as u8, s[2] as u8]
+        }
+    }
+
+    /// Resize to a virtual `rw` x `rh` RGB grid and return only the `cw` x `ch`
+    /// window starting at `(ox, oy)` (area average when shrinking, bilinear when growing).
+    pub fn resize_rgb_region(&self, rw: u32, rh: u32, ox: u32, oy: u32, cw: u32, ch: u32) -> Vec<[u8; 3]> {
+        if rw == 0 || rh == 0 || cw == 0 || ch == 0 {
+            return Vec::new();
+        }
+        let sx = self.width as f32 / rw as f32;
+        let sy = self.height as f32 / rh as f32;
+        let cw_usize = cw as usize;
+        let ch_usize = ch as usize;
+        let mut out = vec![[0u8; 3]; cw_usize.checked_mul(ch_usize).expect("resize_rgb_region size overflow")];
+        for dy in 0..ch_usize {
+            let gy = oy as u64 + dy as u64;
+            let row = &mut out[dy * cw_usize..(dy + 1) * cw_usize];
+            for (dx, px) in row.iter_mut().enumerate() {
+                let gx = ox as u64 + dx as u64;
+                *px = self.resize_rgb_pixel(sx, sy, gx, gy);
+            }
+        }
+        out
+    }
+
     /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
-    #[cfg(feature = "paddle")]
-    pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
+    pub fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
+        self.resize_rgb_region(w, h, 0, 0, w, h)
+    }
+
+    /// Parallel `resize_rgb` for uncapped native desktop detection (`run.is_none()`).
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    pub(crate) fn resize_rgb_par(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
         use rayon::prelude::*;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let sx = self.width as f32 / w as f32;
         let sy = self.height as f32 / h as f32;
-        let mut out = vec![[0u8; 3]; w as usize * h as usize];
-        out.par_chunks_mut(w as usize).enumerate().for_each(|(oy, row)| {
+        let w_usize = w as usize;
+        let mut out = vec![[0u8; 3]; w_usize.checked_mul(h as usize).expect("resize_rgb_par size overflow")];
+        out.par_chunks_mut(w_usize).enumerate().for_each(|(oy, row)| {
             for (ox, px) in row.iter_mut().enumerate() {
-                if sx > 1.0 || sy > 1.0 {
-                    let x0 = (ox as f32 * sx) as u32;
-                    let x1 = (((ox + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
-                    let y0 = (oy as f32 * sy) as u32;
-                    let y1 = (((oy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
-                    let mut acc = [0u32; 3];
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let p = self.rgb(x, y);
-                            acc[0] += p[0] as u32;
-                            acc[1] += p[1] as u32;
-                            acc[2] += p[2] as u32;
-                        }
-                    }
-                    let n = (x1 - x0) * (y1 - y0);
-                    *px = [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8];
-                } else {
-                    let s = self.sample((ox as f32 + 0.5) * sx, (oy as f32 + 0.5) * sy);
-                    *px = [s[0] as u8, s[1] as u8, s[2] as u8];
-                }
+                *px = self.resize_rgb_pixel(sx, sy, ox as u64, oy as u64);
             }
         });
         out
@@ -148,14 +183,22 @@ impl<'a> ImageRef<'a> {
 
     /// 8-bit luminance.
     pub fn to_gray(&self) -> GrayImage {
-        use rayon::prelude::*;
-        let mut data = vec![0u8; self.width as usize * self.height as usize];
-        data.par_chunks_mut(self.width as usize).enumerate().for_each(|(y, row)| {
-            for (x, v) in row.iter_mut().enumerate() {
-                let [r, g, b] = self.rgb(x as u32, y as u32);
-                *v = ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
+        let w = self.width as usize;
+        let mut data = vec![0u8; w * self.height as usize];
+        for y in 0..self.height {
+            let src = self.row(y);
+            let dst = &mut data[y as usize * w..(y as usize + 1) * w];
+            for (p, v) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                let (r, g, b) = if p[3] == 255 {
+                    (p[0] as u32, p[1] as u32, p[2] as u32)
+                } else {
+                    let a = p[3] as u32;
+                    let bg = 255 * (255 - a);
+                    ((p[0] as u32 * a + bg) / 255, (p[1] as u32 * a + bg) / 255, (p[2] as u32 * a + bg) / 255)
+                };
+                *v = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
             }
-        });
+        }
         GrayImage { width: self.width, height: self.height, data }
     }
 }
@@ -406,6 +449,13 @@ impl Marks {
 }
 
 impl GrayImage {
+    /// Whether `width` and `height` are non-zero and `data` holds at least `width * height` pixels.
+    pub(crate) fn valid_dimensions(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.width as usize).checked_mul(self.height as usize).is_some_and(|n| self.data.len() >= n)
+    }
+
     #[inline]
     pub fn get(&self, x: u32, y: u32) -> u8 {
         self.data[y as usize * self.width as usize + x as usize]
