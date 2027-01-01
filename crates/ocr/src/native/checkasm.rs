@@ -30,10 +30,8 @@ impl Rng {
     fn packed_kn(&mut self, k: usize, n: usize, p: PanelWidth) -> PackedB { PackedB::from_matmul_kn(&self.sym(k * n, 0.3), k, n, p) }
     fn packed_conv(&mut self, oc: usize, ic: usize, kh: usize, kw: usize, lim: f32, p: PanelWidth) -> (Vec<f32>, PackedB) { let w = self.sym(oc * ic * kh * kw, lim); let pb = PackedB::from_conv_oihw(&w, oc, ic, kh, kw, p); (w, pb) }
     fn dw(&mut self, c: usize, kh: usize, kw: usize, bias: bool) -> DwWeights { let (w, b) = (self.sym(c * kh * kw, 0.35), bias.then(|| self.sym(c, 0.2))); DwWeights::from_oihw(&w, b.as_deref(), c, kh, kw) }
-    fn prescaled_pw(&mut self, oc: usize, ic: usize) -> PackedBScratch {
-        let mut s = PackedBScratch::default();
-        self.packed_conv(oc, ic, 1, 1, 0.3, PanelWidth::auto(oc)).1.scale_cols_into(&self.vec(oc, 1.0, 2.0), &mut s);
-        s
+    fn scaled_pw<'s>(&mut self, oc: usize, ic: usize, slot: &'s mut PackedBScratch) -> &'s PackedB {
+        self.packed_conv(oc, ic, 1, 1, 0.3, PanelWidth::auto(oc)).1.scale_cols_into(&self.vec(oc, 1.0, 2.0), slot)
     }
 }
 fn pool_scratch(n: usize) -> (EnginePool, Vec<ThreadScratch>) { (EnginePool::new(n), (0..n).map(|_| ThreadScratch::default()).collect()) }
@@ -340,19 +338,14 @@ fn checkasm_fused_fpn_kernels_and_canaries() {
         check_close_buf(1, 3e-5, "dw_gap", &gap_ref, |o| compute_dw_gap_exact(&pool, &inp, hw, &dw, pad, o, &mut scratch));
     }
     for &(h, w, fc, ch, k, pad) in &[(13usize, 19usize, 96, 24, 7, 3), (11, 15, 64, 16, 5, 2), (7, 9, 19, 17, 3, 1)] {
-        let (hw, geom, inp, dw) = (Hw::new(h, w), Conv2d::sym(k, 1, pad), rng.sym(h * w * fc, 1.0), rng.dw(fc, k, k, true));
-        let mut spw_slot = rng.prescaled_pw(ch, fc);
-        let spw = rng.packed_conv(ch, fc, 1, 1, 0.3, PanelWidth::auto(ch)).1;
-        let spw = spw.scale_cols_into(&rng.vec(ch, 1.0, 2.0), &mut spw_slot);
+        let (hw, geom, inp, dw, mut spw_slot) = (Hw::new(h, w), Conv2d::sym(k, 1, pad), rng.sym(h * w * fc, 1.0), rng.dw(fc, k, k, true), PackedBScratch::default());
+        let spw = rng.scaled_pw(ch, fc, &mut spw_slot);
         let (dw_ref, _) = dw_scalar_oracle(&inp, hw, &dw, &geom, Activation::None, false);
         check_close_buf(1, 4e-5, "dw_pw_se", &gemm_scalar_plain(&dw_ref, fc, spw, hw.area()), |o| dw_then_pw_se_fused(&pool, &inp, hw, &dw, pad, spw, o, &mut scratch));
     }
     for &(ch, cw, fh, fw, ic, fc) in &[(5usize, 7usize, 10, 14, 48, 96), (6, 5, 11, 10, 32, 64), (3, 4, 7, 9, 19, 17)] {
-        let (fine, coarse_hw) = (Hw::new(fh, fw), Hw::new(ch, cw));
-        let (inp, coarse) = (rng.sym(fine.area() * ic, 1.0), rng.sym(coarse_hw.area() * fc, 1.0));
-        let mut slat_slot = PackedBScratch::default();
-        let slat_base = rng.packed_conv(fc, ic, 1, 1, 0.3, PanelWidth::auto(fc)).1;
-        let slat = slat_base.scale_cols_into(&rng.vec(fc, 1.0, 2.0), &mut slat_slot);
+        let (fine, coarse_hw, mut slat_slot) = (Hw::new(fh, fw), Hw::new(ch, cw), PackedBScratch::default());
+        let (inp, coarse, slat) = (rng.sym(fine.area() * ic, 1.0), rng.sym(coarse_hw.area() * fc, 1.0), rng.scaled_pw(fc, ic, &mut slat_slot));
         check_close_buf(1, 3e-5, "lat_up2", &fpn_lat_up2_oracle(&inp, fine, ic, slat, &coarse, coarse_hw), |o| lateral_se_plus_up2_fused(&pool, &inp, fine, slat, &coarse, coarse_hw, o, &mut scratch));
     }
     // Zero-out2 fused Level-2 FPN (multi-X-tile `w0=140`, 5x5, tiny `3x4` kernel > image)
@@ -360,8 +353,7 @@ fn checkasm_fused_fpn_kernels_and_canaries() {
         let (fine, coarse_hw, geom) = (Hw::new(h0, w0), Hw::new(h0.div_ceil(2), w0.div_ceil(2)), Conv2d::sym(k, 1, pad));
         let (p2, out3, dw) = (rng.sym(fine.area() * ic, 1.0), rng.sym(coarse_hw.area() * fc, 1.0), rng.dw(fc, k, k, true));
         let (mut slat_slot, mut spw_slot) = (PackedBScratch::default(), PackedBScratch::default());
-        let (slat_b, spw_b) = (rng.packed_conv(fc, ic, 1, 1, 0.3, PanelWidth::auto(fc)).1, rng.packed_conv(ch, fc, 1, 1, 0.3, PanelWidth::auto(ch)).1);
-        let (slat, spw) = (slat_b.scale_cols_into(&rng.vec(fc, 1.0, 2.0), &mut slat_slot), spw_b.scale_cols_into(&rng.vec(ch, 1.0, 2.0), &mut spw_slot));
+        let (slat, spw) = (rng.scaled_pw(fc, ic, &mut slat_slot), rng.scaled_pw(ch, fc, &mut spw_slot));
         let (dw_ref, gap_ref) = dw_scalar_oracle(&fpn_lat_up2_oracle(&p2, fine, ic, slat, &out3, coarse_hw), fine, &dw, &geom, Activation::None, true);
         check_close_buf(1, 5e-5, "fused_l2 gap", &gap_ref, |o| compute_fused_lat_dw_gap_exact(&pool, &p2, fine, slat, &out3, coarse_hw, &dw, pad, o, &mut scratch));
         check_close_buf(2, 6e-5, "fused_l2 pan", &gemm_scalar_plain(&dw_ref, fc, spw, fine.area()), |o| fused_lat_up2_pan_head(&pool, &p2, fine, slat, &out3, coarse_hw, &dw, pad, spw, o, &mut scratch));
@@ -546,127 +538,4 @@ fn checkasm_image_simd_crop_postprocess_and_pool() {
     let after = std::sync::atomic::AtomicUsize::new(0);
     pool.par_for(19, |_tid, i| { after.fetch_add(i + 1, std::sync::atomic::Ordering::Relaxed); });
     assert_eq!(after.load(std::sync::atomic::Ordering::Relaxed), 19 * 20 / 2);
-}
-
-#[test]
-fn checkasm_onnx_parser_and_matcher_guards() {
-    use super::blocks::Cursor;
-    use super::det::match_resize_nearest;
-    use super::onnx::parse_onnx;
-    use super::rec::{match_avgpool_3x2, match_layernorm, match_shape};
-
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        loop { let b = (v & 0x7f) as u8; v >>= 7; out.push(if v != 0 { b | 0x80 } else { b }); if v == 0 { break; } }
-    }
-    fn tag(out: &mut Vec<u8>, f: u32, w: u8) { varint(out, ((f as u64) << 3) | w as u64); }
-    fn bytes(out: &mut Vec<u8>, f: u32, b: &[u8]) { tag(out, f, 2); varint(out, b.len() as u64); out.extend_from_slice(b); }
-    fn str_f(out: &mut Vec<u8>, f: u32, s: &str) { bytes(out, f, s.as_bytes()); }
-    fn int_f(out: &mut Vec<u8>, f: u32, v: i64) { tag(out, f, 0); varint(out, v as u64); }
-    fn vi(name: &str, elem_type: Option<i64>) -> Vec<u8> {
-        let mut v = Vec::new(); str_f(&mut v, 1, name);
-        if let Some(et) = elem_type {
-            let (mut tt, mut tp) = (Vec::new(), Vec::new());
-            int_f(&mut tt, 1, et); bytes(&mut tp, 1, &tt); bytes(&mut v, 2, &tp);
-        }
-        v
-    }
-    fn attr_i(name: &str, v: i64) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); int_f(&mut a, 3, v); int_f(&mut a, 20, 2); a }
-    fn attr_s(name: &str, v: &str) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); str_f(&mut a, 4, v); int_f(&mut a, 20, 3); a }
-    fn attr_ints(name: &str, vs: &[i64]) -> Vec<u8> {
-        let mut a = Vec::new(); str_f(&mut a, 1, name); for &v in vs { int_f(&mut a, 8, v); } int_f(&mut a, 20, 7); a
-    }
-    fn node(op: &str, ins: &[&str], out_name: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
-        let mut n = Vec::new();
-        for &i in ins { str_f(&mut n, 1, i); }
-        str_f(&mut n, 2, out_name); str_f(&mut n, 4, op);
-        for a in attrs { bytes(&mut n, 5, a); }
-        n
-    }
-    fn f32_tensor(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
-        let mut t = Vec::new();
-        for &d in dims { int_f(&mut t, 1, d); }
-        int_f(&mut t, 2, 1); str_f(&mut t, 8, name);
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        bytes(&mut t, 9, &raw); t
-    }
-    fn model(opset: i64, in_et: Option<i64>, out_et: Option<i64>, nodes: &[Vec<u8>], inits: &[Vec<u8>], out_name: &str) -> Vec<u8> {
-        let mut g = Vec::new();
-        for n in nodes { bytes(&mut g, 1, n); }
-        for t in inits { bytes(&mut g, 5, t); }
-        bytes(&mut g, 11, &vi("x", in_et)); bytes(&mut g, 12, &vi(out_name, out_et));
-        let (mut op, mut m) = (Vec::new(), Vec::new());
-        int_f(&mut op, 2, opset); bytes(&mut m, 7, &g); bytes(&mut m, 8, &op); m
-    }
-
-    // 1. Opset range 11..=19
-    let id_node = node("Relu", &["x"], "y", &[]);
-    assert!(parse_onnx(&model(10, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
-    assert!(parse_onnx(&model(19, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_some());
-    assert!(parse_onnx(&model(20, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
-
-    // 2. Non-FLOAT ValueInfoProto rejected on input or output
-    assert!(parse_onnx(&model(14, Some(10), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
-    assert!(parse_onnx(&model(14, Some(1), Some(7), std::slice::from_ref(&id_node), &[], "y")).is_none());
-
-    // 3. Unknown / unsupported AttrType rejected instead of silently dropped
-    let mut floats_attr = Vec::new(); str_f(&mut floats_attr, 1, "bad"); bytes(&mut floats_attr, 7, &1.0f32.to_le_bytes()); int_f(&mut floats_attr, 20, 6);
-    let mut unk_attr = Vec::new(); str_f(&mut unk_attr, 1, "unk"); int_f(&mut unk_attr, 20, 99);
-    assert!(parse_onnx(&model(14, Some(1), Some(1), &[node("Relu", &["x"], "y", &[floats_attr])], &[], "y")).is_none());
-    assert!(parse_onnx(&model(14, Some(1), Some(1), &[node("Relu", &["x"], "y", &[unk_attr])], &[], "y")).is_none());
-
-    // 4. O(N) Identity chain alias resolution
-    let mut id_nodes = Vec::with_capacity(1000);
-    let names: Vec<String> = (0..=1000).map(|i| if i == 0 { "x".to_string() } else { format!("id_{i}") }).collect();
-    for i in 0..1000 { id_nodes.push(node("Identity", &[&names[i]], &names[i + 1], &[])); }
-    let b_id = model(14, Some(1), Some(1), &id_nodes, &[], &names[1000]);
-    let g_id = parse_onnx(&b_id).unwrap();
-    assert_eq!(g_id.input, "x"); assert_eq!(g_id.output, "x"); assert!(g_id.nodes.is_empty());
-
-    // 5. Resize.axes rejected
-    let scales = f32_tensor("sc", &[4], &[1.0, 1.0, 2.0, 2.0]);
-    let base_rz = [attr_s("mode", "nearest"), attr_s("coordinate_transformation_mode", "asymmetric"), attr_s("nearest_mode", "floor")];
-    let b_rz_ok = model(14, Some(1), Some(1), &[node("Resize", &["x", "", "sc"], "y", &base_rz)], std::slice::from_ref(&scales), "y");
-    assert_eq!(match_resize_nearest(&Cursor::new(&parse_onnx(&b_rz_ok).unwrap()), "x", 2.0), Some("y"));
-    let mut rz_axes = base_rz.to_vec(); rz_axes.push(attr_ints("axes", &[2, 3]));
-    let b_rz_bad = model(18, Some(1), Some(1), &[node("Resize", &["x", "", "sc"], "y", &rz_axes)], &[scales], "y");
-    assert!(match_resize_nearest(&Cursor::new(&parse_onnx(&b_rz_bad).unwrap()), "x", 2.0).is_none());
-
-    // 6. AveragePool.dilations rejected when != [1, 1]
-    let base_ap = [attr_ints("kernel_shape", &[3, 2]), attr_ints("strides", &[3, 2])];
-    let b_ap_ok = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &base_ap)], &[], "y");
-    assert_eq!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_ok).unwrap()), "x"), Some("y"));
-    let mut ap_d1 = base_ap.to_vec(); ap_d1.push(attr_ints("dilations", &[1, 1]));
-    let b_ap_d1 = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &ap_d1)], &[], "y");
-    assert_eq!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_d1).unwrap()), "x"), Some("y"));
-    let mut ap_d2 = base_ap.to_vec(); ap_d2.push(attr_ints("dilations", &[2, 1]));
-    let b_ap_d2 = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &ap_d2)], &[], "y");
-    assert!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_d2).unwrap()), "x").is_none());
-
-    // 7. Shape.start / Shape.end rejected
-    let b_sh_ok = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[])], &[], "y");
-    assert_eq!(match_shape(&Cursor::new(&parse_onnx(&b_sh_ok).unwrap()), "x"), Some("y"));
-    let b_sh_s = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[attr_i("start", 1)])], &[], "y");
-    assert!(match_shape(&Cursor::new(&parse_onnx(&b_sh_s).unwrap()), "x").is_none());
-    let b_sh_e = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[attr_i("end", 3)])], &[], "y");
-    assert!(match_shape(&Cursor::new(&parse_onnx(&b_sh_e).unwrap()), "x").is_none());
-
-    // 8. LayerNorm Pow(NaN) rejected (NaN-safe exponent check)
-    let ln_nodes = [
-        node("ReduceMean", &["x"], "m1", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
-        node("Sub", &["x", "m1"], "sub", &[]),
-        node("Pow", &["sub", "exp"], "sq", &[]),
-        node("ReduceMean", &["sq"], "m2", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
-        node("Add", &["m2", "eps"], "ae", &[]),
-        node("Sqrt", &["ae"], "sd", &[]),
-        node("Div", &["sub", "sd"], "dv", &[]),
-        node("Mul", &["dv", "gm"], "ml", &[]),
-        node("Add", &["ml", "bt"], "y", &[]),
-    ];
-    let mk_ln = |exp: f32| {
-        let inits = [f32_tensor("exp", &[], &[exp]), f32_tensor("eps", &[], &[1e-5]), f32_tensor("gm", &[4], &[1.0; 4]), f32_tensor("bt", &[4], &[0.0; 4])];
-        model(11, Some(1), Some(1), &ln_nodes, &inits, "y")
-    };
-    let (b_ln_ok, b_ln_nan) = (mk_ln(2.0), mk_ln(f32::NAN));
-    assert!(match_layernorm(&Cursor::new(&parse_onnx(&b_ln_ok).unwrap()), "x", 4).is_some());
-    assert!(match_layernorm(&Cursor::new(&parse_onnx(&b_ln_nan).unwrap()), "x", 4).is_none());
 }

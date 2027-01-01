@@ -126,10 +126,10 @@ fn match_ct2x2<'a>(c: &Cursor<'a>, inp: &str, ic: usize, oc: usize) -> Option<(&
 }
 
 #[inline(never)]
-pub(super) fn match_resize_nearest<'a>(c: &Cursor<'a>, inp: &str, scale: f32) -> Option<&'a str> {
-    let n = c.next_op("Resize")?;
+fn match_resize_nearest<'a>(c: &Cursor<'a>, inp: &str, scale: f32) -> Option<&'a str> {
+    let n = c.next_op("Resize").filter(|n| n.inputs.len() == 3 && n.inputs[0] == inp)?;
     let roi_ok = n.inputs[1].is_empty() || c.graph.initializers.get(n.inputs[1]).is_some_and(|t| t.dims == [0]);
-    (n.inputs.len() == 3 && n.inputs[0] == inp && roi_ok && n.attr_s("mode") == Some("nearest")
+    (roi_ok && n.attr_s("mode") == Some("nearest")
         && n.attr_s("coordinate_transformation_mode") == Some("asymmetric")
         && n.attr_s("nearest_mode") == Some("floor")
         && n.attr_i("exclude_outside").unwrap_or(0) == 0 && n.attr_i("antialias").unwrap_or(0) == 0
@@ -333,4 +333,15 @@ fn run_stage(pool: &EnginePool, blocks: &[BackboneBlock], mut prev_tap: Option<&
         hw = blk.run_into(Some(pool), inp, hw, mid, out, (i == last).then_some(&mut *gap_out), scratch);
     }
     hw
+}
+
+#[cfg(test)]
+#[test]
+fn det_resize_matcher_rejects_axes() {
+    use super::onnx::test_pb::*;
+    let sc = [f32_tensor("sc", &[4], &[1.0, 1.0, 2.0, 2.0])];
+    let base = [attr_s("mode", "nearest"), attr_s("coordinate_transformation_mode", "asymmetric"), attr_s("nearest_mode", "floor")];
+    let mut bad = base.to_vec(); bad.push(attr_ints("axes", &[2, 3]));
+    assert!(with_cursor(14, &[node("Resize", &["x", "", "sc"], "y", &base)], &sc, |c| match_resize_nearest(c, "x", 2.0) == Some("y")));
+    assert!(with_cursor(18, &[node("Resize", &["x", "", "sc"], "y", &bad)], &sc, |c| match_resize_nearest(c, "x", 2.0).is_none()));
 }

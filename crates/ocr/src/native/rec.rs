@@ -129,7 +129,7 @@ impl Linear {
     }
 }
 
-pub(super) struct LayerNorm { gamma: AlignedBuf, beta: AlignedBuf, eps: f32 }
+struct LayerNorm { gamma: AlignedBuf, beta: AlignedBuf, eps: f32 }
 impl LayerNorm {
     fn run(&self, inp: &[f32], rows: usize, d: usize, out: &mut [f32]) {
         layernorm_rows(inp, rows, d, self.gamma.as_slice(), self.beta.as_slice(), self.eps, out);
@@ -176,7 +176,7 @@ fn match_reduce_mean_last<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
 }
 
 #[inline(never)]
-pub(super) fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm, &'a str)> {
+fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm, &'a str)> {
     let sub = c.binary("Sub", inp, match_reduce_mean_last(c, inp)?)?;
     let (pow, exp) = c.binary_scalar("Pow", sub, 3)?;
     if !exp.is_finite() || (exp - 2.0).abs() > 1e-5 { return None; }
@@ -187,12 +187,12 @@ pub(super) fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option
 }
 
 #[inline(never)]
-pub(super) fn match_shape<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
+fn match_shape<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
     c.unary_node("Shape", inp).filter(|n| !n.has_attr("start") && !n.has_attr("end")).map(|n| n.output)
 }
 
 #[inline(never)]
-pub(super) fn match_avgpool_3x2<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
+fn match_avgpool_3x2<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
     let ap = c.unary_node("AveragePool", inp)?;
     if ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2])
         || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] || ap.attr_i("ceil_mode").unwrap_or(0) != 0
@@ -460,5 +460,30 @@ impl SvtrBlock {
             let buf = sc.buf_c.acquire(need).as_mut_ptr();
             unsafe { svtr_mha_head_from_qkv(qkv.as_ptr(), tlen, c, head, head_dim, d_pad, self.scale, buf, dst as *mut f32) };
         });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rec_matcher_guards() {
+    use super::onnx::test_pb::*;
+    let ap = [attr_ints("kernel_shape", &[3, 2]), attr_ints("strides", &[3, 2])];
+    for (dil, ok) in [(None, true), (Some(&[1, 1][..]), true), (Some(&[2, 1][..]), false)] {
+        let mut a = ap.to_vec(); if let Some(d) = dil { a.push(attr_ints("dilations", d)); }
+        assert_eq!(with_cursor(19, &[node("AveragePool", &["x"], "y", &a)], &[], |c| match_avgpool_3x2(c, "x") == Some("y")), ok);
+    }
+    for (attrs, ok) in [(&[][..], true), (&[attr_i("start", 1)][..], false), (&[attr_i("end", 3)][..], false)] {
+        assert_eq!(with_cursor(15, &[node("Shape", &["x"], "y", attrs)], &[], |c| match_shape(c, "x") == Some("y")), ok);
+    }
+    let ln = [
+        node("ReduceMean", &["x"], "m1", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
+        node("Sub", &["x", "m1"], "sub", &[]), node("Pow", &["sub", "exp"], "sq", &[]),
+        node("ReduceMean", &["sq"], "m2", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
+        node("Add", &["m2", "eps"], "ae", &[]), node("Sqrt", &["ae"], "sd", &[]),
+        node("Div", &["sub", "sd"], "dv", &[]), node("Mul", &["dv", "gm"], "ml", &[]), node("Add", &["ml", "bt"], "y", &[]),
+    ];
+    for (exp, ok) in [(2.0f32, true), (f32::NAN, false)] {
+        let inits = [f32_tensor("exp", &[], &[exp]), f32_tensor("eps", &[], &[1e-5]), f32_tensor("gm", &[4], &[1.0; 4]), f32_tensor("bt", &[4], &[0.0; 4])];
+        assert_eq!(with_cursor(11, &ln, &inits, |c| match_layernorm(c, "x", 4).is_some()), ok);
     }
 }

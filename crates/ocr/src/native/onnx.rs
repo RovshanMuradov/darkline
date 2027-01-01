@@ -119,7 +119,7 @@ fn parse_vi(bytes: &[u8]) -> Option<(&str, bool)> {
                         }
                         Some(())
                     })?,
-                    (4 | 5 | 8 | 9, 2) => { float_ok = false; t.skip(tw)?; }
+                    (4 | 5 | 7 | 8 | 9, 2) => { float_ok = false; t.skip(tw)?; }
                     (_, w) => t.skip(w)?,
                 }
                 Some(())
@@ -254,5 +254,85 @@ impl<'a> Proto<'a> {
     }
     #[inline(never)] fn skip(&mut self, wire: u8) -> Option<()> {
         match wire { 0 => self.varint().map(|_| ()), 1 => self.take(8).map(|_| ()), 2 => self.bytes().map(|_| ()), 5 => self.take(4).map(|_| ()), _ => None }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_pb {
+    use super::super::blocks::Cursor;
+    use super::parse_onnx;
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop { let b = (v & 0x7f) as u8; v >>= 7; out.push(if v != 0 { b | 0x80 } else { b }); if v == 0 { break; } }
+    }
+    fn bytes(out: &mut Vec<u8>, f: u32, b: &[u8]) { varint(out, ((f as u64) << 3) | 2); varint(out, b.len() as u64); out.extend_from_slice(b); }
+    fn str_f(out: &mut Vec<u8>, f: u32, s: &str) { bytes(out, f, s.as_bytes()); }
+    fn int_f(out: &mut Vec<u8>, f: u32, v: i64) { varint(out, (f as u64) << 3); varint(out, v as u64); }
+    fn vi(name: &str, elem_type: Option<i64>) -> Vec<u8> {
+        let mut v = Vec::new(); str_f(&mut v, 1, name);
+        if let Some(et) = elem_type { let (mut tt, mut tp) = (Vec::new(), Vec::new()); int_f(&mut tt, 1, et); bytes(&mut tp, 1, &tt); bytes(&mut v, 2, &tp); }
+        v
+    }
+    pub fn attr_i(name: &str, v: i64) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); int_f(&mut a, 3, v); int_f(&mut a, 20, 2); a }
+    pub fn attr_s(name: &str, v: &str) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); str_f(&mut a, 4, v); int_f(&mut a, 20, 3); a }
+    pub fn attr_ints(name: &str, vs: &[i64]) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); for &v in vs { int_f(&mut a, 8, v); } int_f(&mut a, 20, 7); a }
+    pub fn node(op: &str, ins: &[&str], out_name: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut n = Vec::new();
+        for &i in ins { str_f(&mut n, 1, i); }
+        str_f(&mut n, 2, out_name); str_f(&mut n, 4, op);
+        for a in attrs { bytes(&mut n, 5, a); }
+        n
+    }
+    pub fn f32_tensor(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims { int_f(&mut t, 1, d); }
+        int_f(&mut t, 2, 1); str_f(&mut t, 8, name);
+        bytes(&mut t, 9, &vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        t
+    }
+    fn model_vi(opset: i64, in_vi: &[u8], out_vi: &[u8], nodes: &[Vec<u8>], inits: &[Vec<u8>]) -> Vec<u8> {
+        let (mut g, mut op, mut m) = (Vec::new(), Vec::new(), Vec::new());
+        for n in nodes { bytes(&mut g, 1, n); }
+        for t in inits { bytes(&mut g, 5, t); }
+        bytes(&mut g, 11, in_vi); bytes(&mut g, 12, out_vi);
+        int_f(&mut op, 2, opset); bytes(&mut m, 7, &g); bytes(&mut m, 8, &op); m
+    }
+    fn model(opset: i64, in_et: Option<i64>, out_et: Option<i64>, nodes: &[Vec<u8>], inits: &[Vec<u8>], out_name: &str) -> Vec<u8> {
+        model_vi(opset, &vi("x", in_et), &vi(out_name, out_et), nodes, inits)
+    }
+    pub fn with_cursor<R>(opset: i64, nodes: &[Vec<u8>], inits: &[Vec<u8>], f: impl FnOnce(&Cursor<'_>) -> R) -> R {
+        let b = model(opset, Some(1), Some(1), nodes, inits, "y");
+        f(&Cursor::new(&parse_onnx(&b).unwrap()))
+    }
+
+    #[test]
+    fn onnx_parser_guards() {
+        let relu = [node("Relu", &["x"], "y", &[])];
+        // 1. Opset range 11..=19
+        for (op, ok) in [(10, false), (11, true), (19, true), (20, false)] {
+            assert_eq!(parse_onnx(&model(op, Some(1), Some(1), &relu, &[], "y")).is_some(), ok);
+        }
+        // 2. Non-FLOAT / non-tensor ValueInfoProto rejected; omitted type allowed
+        for (ie, oe, ok) in [(None, None, true), (Some(10), Some(1), false), (Some(1), Some(7), false)] {
+            assert_eq!(parse_onnx(&model(14, ie, oe, &relu, &[], "y")).is_some(), ok);
+        }
+        let (mut opq_vi, mut opq_tp) = (Vec::new(), Vec::new());
+        str_f(&mut opq_vi, 1, "x"); bytes(&mut opq_tp, 7, &[]); bytes(&mut opq_vi, 2, &opq_tp);
+        assert!(parse_onnx(&model_vi(14, &opq_vi, &vi("y", Some(1)), &relu, &[])).is_none());
+        // 3. Unknown / unsupported AttrType rejected instead of silently dropped
+        let (mut floats_attr, mut unk_attr) = (Vec::new(), Vec::new());
+        str_f(&mut floats_attr, 1, "bad"); bytes(&mut floats_attr, 7, &1.0f32.to_le_bytes()); int_f(&mut floats_attr, 20, 6);
+        str_f(&mut unk_attr, 1, "unk"); int_f(&mut unk_attr, 20, 99);
+        for attr in [floats_attr, unk_attr] {
+            assert!(parse_onnx(&model(14, Some(1), Some(1), &[node("Relu", &["x"], "y", &[attr])], &[], "y")).is_none());
+        }
+        // 4. O(N) Identity chain alias resolution + cycle termination
+        let names: Vec<String> = (0..=1000).map(|i| if i == 0 { "x".into() } else { format!("id_{i}") }).collect();
+        let id_nodes: Vec<_> = (0..1000).map(|i| node("Identity", &[&names[i]], &names[i + 1], &[])).collect();
+        let b_id = model(14, Some(1), Some(1), &id_nodes, &[], &names[1000]);
+        let g_id = parse_onnx(&b_id).unwrap();
+        assert_eq!((g_id.input, g_id.output, g_id.nodes.len()), ("x", "x", 0));
+        let cyc = [node("Identity", &["b"], "a", &[]), node("Identity", &["a"], "b", &[])];
+        assert!(parse_onnx(&model(14, Some(1), Some(1), &cyc, &[], "b")).is_some());
     }
 }
