@@ -29,10 +29,7 @@ impl AlignedBuf {
         let bytes = len.checked_mul(size_of::<f32>()).expect("AlignedBuf size overflow");
         let layout = Layout::from_size_align(bytes.max(64), 64).expect("AlignedBuf layout").pad_to_align();
         let ptr = NonNull::new(unsafe { alloc::alloc_zeroed(layout) as *mut f32 }).unwrap_or_else(|| alloc::handle_alloc_error(layout));
-        if self.cap > 0 {
-            unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, Layout::from_size_align_unchecked(self.cap * size_of::<f32>(), 64)) };
-        }
-        (self.ptr, self.cap) = (ptr, layout.size() / size_of::<f32>());
+        *self = Self { ptr, len, cap: layout.size() / size_of::<f32>() };
     }
 
     #[inline(never)] pub fn shrink_if_gt(&mut self, max_floats: usize) { if self.cap > max_floats { *self = Self::new(); } }
@@ -152,10 +149,49 @@ mod imp {
     }
     #[inline] fn unpoison<T>(r: LockResult<T>) -> T { r.unwrap_or_else(|e| e.into_inner()) }
 
+    /// Dekker spin-then-sleep gate shared by worker wakeups and Thread-0 job completion.
+    #[derive(Default)]
+    struct ParkGate {
+        parked: AtomicBool,
+        lock: Mutex<()>,
+        cv: Condvar,
+    }
+
+    impl ParkGate {
+        #[inline]
+        fn wait<T>(&self, mut ready: impl FnMut() -> Option<T>) -> T {
+            if let Some(v) = ready() { return v; }
+            for _ in 0..SPIN_ITERS {
+                std::hint::spin_loop();
+                if let Some(v) = ready() { return v; }
+            }
+            self.wait_cold(ready)
+        }
+
+        #[cold] #[inline(never)]
+        fn wait_cold<T>(&self, mut ready: impl FnMut() -> Option<T>) -> T {
+            self.parked.store(true, Ordering::Relaxed);
+            // Dekker fence paired with `wake_slots` (`fence(SeqCst)`) or final worker's
+            // `active_workers.fetch_sub(1, SeqCst)` + `parked.load(SeqCst)`.
+            fence(Ordering::SeqCst);
+            let res = ready().unwrap_or_else(|| {
+                let mut g = unpoison(self.lock.lock());
+                loop {
+                    if let Some(v) = ready() { break v; }
+                    g = unpoison(self.cv.wait(g));
+                }
+            });
+            self.parked.store(false, Ordering::Relaxed);
+            res
+        }
+
+        #[inline] fn wake(&self) { if self.parked.load(Ordering::SeqCst) { self.wake_cold(); } }
+        #[cold] #[inline(never)] fn wake_cold(&self) { let _g = unpoison(self.lock.lock()); self.cv.notify_one(); }
+    }
+
     struct Job {
-        func: fn(*const (), *mut u8, usize, usize),
+        func: fn(*const (), usize, usize),
         data: *const (),
-        scratch: *mut u8,
         next_task: AtomicUsize,
         num_tasks: usize,
         panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
@@ -165,9 +201,7 @@ mod imp {
     #[derive(Default)]
     struct WorkerSlot {
         epoch: AtomicUsize,
-        parked: AtomicBool,
-        wake_lock: Mutex<()>,
-        wake_cv: Condvar,
+        gate: ParkGate,
     }
 
     struct SharedPool {
@@ -175,11 +209,8 @@ mod imp {
         /// Lives on the heap-allocated `SharedPool` (outliving every worker) so the final worker's
         /// `SeqCst` decrement never holds a live reference into the caller's stack-allocated `Job`.
         active_workers: AtomicUsize,
-        t0_parked: AtomicBool,
-        done_lock: Mutex<()>,
-        done_cv: Condvar,
+        done: ParkGate,
         job: AtomicPtr<Job>,
-        shutdown: AtomicBool,
     }
 
     pub(crate) struct EnginePool {
@@ -192,15 +223,11 @@ mod imp {
         #[inline(never)]
         pub fn new(threads: usize) -> Self {
             let max_workers = threads.clamp(1, 64) - 1;
-            let slots: Box<[WorkerSlot]> = (0..max_workers).map(|_| WorkerSlot::default()).collect();
             let shared = Arc::new(SharedPool {
-                slots,
+                slots: (0..max_workers).map(|_| WorkerSlot::default()).collect(),
                 active_workers: AtomicUsize::new(0),
-                t0_parked: AtomicBool::new(false),
-                done_lock: Mutex::new(()),
-                done_cv: Condvar::new(),
+                done: ParkGate::default(),
                 job: AtomicPtr::new(std::ptr::null_mut()),
-                shutdown: AtomicBool::new(false),
             });
             let mut workers = Vec::with_capacity(max_workers);
             for slot_idx in 0..max_workers {
@@ -213,69 +240,51 @@ mod imp {
         #[inline] pub fn num_threads(&self) -> usize { self.workers.len() + 1 }
     }
 
+    /// Advance `slots`' epochs and Dekker-wake only parked workers (zero syscalls for spinning ones).
+    #[inline]
+    fn wake_slots(slots: &[WorkerSlot]) {
+        for slot in slots {
+            let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
+            slot.epoch.store(next, Ordering::Release);
+        }
+        fence(Ordering::SeqCst);
+        for slot in slots { slot.gate.wake(); }
+    }
+
     // Type-erased core avoids monomorphizing mutex/condvar/spin/panic/fallback loops per closure.
     #[inline(never)]
     pub(super) fn par_dispatch(
-        pool: Option<&EnginePool>, scratch: *mut u8, scratch_len: usize, tasks: usize, blocking: bool,
-        func: fn(*const (), *mut u8, usize, usize), data: *const (),
+        pool: Option<&EnginePool>, tasks: usize, blocking: bool,
+        func: fn(*const (), usize, usize), data: *const (),
     ) {
-        if !scratch.is_null() { assert!(scratch_len >= pool.map_or(usize::from(tasks > 0), EnginePool::num_threads)); }
         // Each participant makes one final claim past the end, including on cancellation.
         if let Some(p) = pool
             && tasks > 1 && p.num_threads() > 1 && tasks <= usize::MAX - p.num_threads() && !IN_POOL.with(Cell::get)
             && let Some(guard) = if blocking { Some(unpoison(p.dispatch_lock.lock())) } else { p.dispatch_lock.try_lock().ok() }
         {
-            let prev = IN_POOL.with(|c| c.replace(true));
+            IN_POOL.with(|c| c.set(true));
             let n_wake = (tasks - 1).min(p.workers.len());
-            let job = Job { func, data, scratch, next_task: AtomicUsize::new(0), num_tasks: tasks, panic: Mutex::new(None) };
+            let job = Job { func, data, next_task: AtomicUsize::new(0), num_tasks: tasks, panic: Mutex::new(None) };
             p.shared.active_workers.store(n_wake, Ordering::Relaxed);
             p.shared.job.store(std::ptr::from_ref(&job).cast_mut(), Ordering::Release);
             // Wake only workers `0..n_wake`; idle workers stay parked with zero syscalls.
-            let active_slots = &p.shared.slots[..n_wake];
-            for slot in active_slots {
-                let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
-                slot.epoch.store(next, Ordering::Release);
-            }
-            // Dekker fence paired with `worker_loop`: skips mutex/futex for every spinning worker.
-            fence(Ordering::SeqCst);
-            for slot in active_slots {
-                if slot.parked.load(Ordering::Relaxed) {
-                    let _g = unpoison(slot.wake_lock.lock());
-                    slot.wake_cv.notify_one();
-                }
-            }
+            wake_slots(&p.shared.slots[..n_wake]);
             run_tasks(0, &job);
-            if p.shared.active_workers.load(Ordering::Acquire) != 0 {
-                for _ in 0..SPIN_ITERS {
-                    if p.shared.active_workers.load(Ordering::Acquire) == 0 { break; }
-                    std::hint::spin_loop();
-                }
-                if p.shared.active_workers.load(Ordering::Acquire) != 0 {
-                    // Dekker sleep paired with final worker's `active_workers.fetch_sub(1, SeqCst)`.
-                    p.shared.t0_parked.store(true, Ordering::SeqCst);
-                    if p.shared.active_workers.load(Ordering::SeqCst) != 0 {
-                        let mut g = unpoison(p.shared.done_lock.lock());
-                        while p.shared.active_workers.load(Ordering::Acquire) != 0 {
-                            g = unpoison(p.shared.done_cv.wait(g));
-                        }
-                    }
-                    p.shared.t0_parked.store(false, Ordering::Relaxed);
-                }
-            }
+            p.shared.done.wait(|| (p.shared.active_workers.load(Ordering::Acquire) == 0).then_some(()));
             p.shared.job.store(std::ptr::null_mut(), Ordering::Release);
-            IN_POOL.with(|c| c.set(prev));
+            IN_POOL.with(|c| c.set(false));
             drop(guard);
             if let Some(payload) = unpoison(job.panic.into_inner()) { std::panic::resume_unwind(payload); }
             return;
         }
-        for i in 0..tasks { func(data, scratch, 0, i); }
+        for i in 0..tasks { func(data, 0, i); }
     }
 
     fn run_tasks(tid: usize, job: &Job) {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
             let task = job.next_task.fetch_add(1, Ordering::Relaxed);
             if task >= job.num_tasks { break; }
-            (job.func)(job.data, job.scratch, tid, task);
+            (job.func)(job.data, tid, task);
         })) {
             job.next_task.store(job.num_tasks, Ordering::Relaxed);
             let mut first = unpoison(job.panic.lock());
@@ -287,34 +296,16 @@ mod imp {
         IN_POOL.with(|c| c.set(true));
         let (tid, slot, mut seen) = (slot_idx + 1, &shared.slots[slot_idx], 0usize);
         loop {
-            let mut cur = slot.epoch.load(Ordering::Acquire);
-            for _ in 0..SPIN_ITERS {
-                if cur != seen { break; }
-                std::hint::spin_loop();
-                cur = slot.epoch.load(Ordering::Acquire);
-            }
-            if cur == seen {
-                slot.parked.store(true, Ordering::Relaxed);
-                fence(Ordering::SeqCst);
-                cur = slot.epoch.load(Ordering::Acquire);
-                if cur == seen {
-                    let mut g = unpoison(slot.wake_lock.lock());
-                    while { cur = slot.epoch.load(Ordering::Acquire); cur == seen } {
-                        g = unpoison(slot.wake_cv.wait(g));
-                    }
-                }
-                slot.parked.store(false, Ordering::Relaxed);
-            }
-            seen = cur;
-            if shared.shutdown.load(Ordering::Acquire) { break; }
+            seen = slot.gate.wait(|| {
+                let cur = slot.epoch.load(Ordering::Acquire);
+                (cur != seen).then_some(cur)
+            });
             let ptr = shared.job.load(Ordering::Acquire);
-            if !ptr.is_null() {
-                run_tasks(tid, unsafe { &*ptr });
-                // `&Job` is dead before signaling completion on heap-owned `shared.active_workers`.
-                if shared.active_workers.fetch_sub(1, Ordering::SeqCst) == 1 && shared.t0_parked.load(Ordering::SeqCst) {
-                    let _g = unpoison(shared.done_lock.lock());
-                    shared.done_cv.notify_one();
-                }
+            if ptr.is_null() { break; }
+            run_tasks(tid, unsafe { &*ptr });
+            // `&Job` is dead before signaling completion on heap-owned `shared.active_workers`.
+            if shared.active_workers.fetch_sub(1, Ordering::SeqCst) == 1 {
+                shared.done.wake();
             }
         }
     }
@@ -322,44 +313,39 @@ mod imp {
     impl Drop for EnginePool {
         #[inline(never)]
         fn drop(&mut self) {
-            self.shared.shutdown.store(true, Ordering::Release);
-            let slots = &self.shared.slots[..self.workers.len()];
-            for slot in slots {
-                let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
-                slot.epoch.store(next, Ordering::Release);
-            }
-            fence(Ordering::SeqCst);
-            for slot in slots {
-                let _g = unpoison(slot.wake_lock.lock());
-                slot.wake_cv.notify_one();
-            }
+            // `job` is null outside `par_dispatch`; advancing epochs with null `job` signals shutdown.
+            wake_slots(&self.shared.slots[..self.workers.len()]);
             for h in self.workers.drain(..) { let _ = h.join(); }
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))] pub(crate) use imp::EnginePool;
-#[cfg(not(target_arch = "wasm32"))] use imp::par_dispatch;
 #[cfg(target_arch = "wasm32")] pub(crate) struct EnginePool;
 #[cfg(target_arch = "wasm32")] impl EnginePool { pub fn new(_: usize) -> Self { Self } #[inline] pub fn num_threads(&self) -> usize { 1 } }
-#[cfg(target_arch = "wasm32")] #[inline(never)]
-fn par_dispatch(_: Option<&EnginePool>, scratch: *mut u8, scratch_len: usize, tasks: usize, _: bool, func: fn(*const (), *mut u8, usize, usize), data: *const ()) {
-    if !scratch.is_null() { assert!(scratch_len >= usize::from(tasks > 0)); }
-    for i in 0..tasks { func(data, scratch, 0, i); }
-}
 
 #[inline]
 fn dispatch_fn<F: Fn(usize, usize) + Sync>(pool: Option<&EnginePool>, tasks: usize, blocking: bool, f: F) {
-    fn call<F: Fn(usize, usize) + Sync>(d: *const (), _: *mut u8, tid: usize, t: usize) { unsafe { (&*(d as *const F))(tid, t) }; }
-    par_dispatch(pool, std::ptr::null_mut(), 0, tasks, blocking, call::<F>, std::ptr::from_ref(&f).cast());
+    #[cfg(target_arch = "wasm32")] { let _ = (pool, blocking); for i in 0..tasks { f(0, i); } }
+    #[cfg(not(target_arch = "wasm32"))] {
+        fn call<F: Fn(usize, usize) + Sync>(d: *const (), tid: usize, t: usize) { unsafe { (&*(d as *const F))(tid, t) }; }
+        imp::par_dispatch(pool, tasks, blocking, call::<F>, std::ptr::from_ref(&f).cast());
+    }
 }
+
+struct SyncPtr<S>(*mut S);
+unsafe impl<S: Send> Sync for SyncPtr<S> {}
+impl<S> SyncPtr<S> { #[inline] fn ptr(&self) -> *mut S { self.0 } }
 
 #[inline]
 fn dispatch_with<S: Send, F: Fn(&mut S, usize) + Sync>(pool: Option<&EnginePool>, scratch: &mut [S], tasks: usize, blocking: bool, f: F) {
-    fn call<S, F: Fn(&mut S, usize) + Sync>(d: *const (), sc: *mut u8, tid: usize, t: usize) {
-        unsafe { (&*(d as *const F))(&mut *(sc as *mut S).add(tid), t) };
-    }
-    par_dispatch(pool, scratch.as_mut_ptr().cast(), scratch.len(), tasks, blocking, call::<S, F>, std::ptr::from_ref(&f).cast());
+    if tasks == 0 { return; }
+    assert!(scratch.len() >= pool.map_or(1, EnginePool::num_threads));
+    let base = SyncPtr(scratch.as_mut_ptr());
+    dispatch_fn(pool, tasks, blocking, move |tid, t| {
+        // SAFETY: `tid < num_threads <= scratch.len()`, and each thread has a unique `tid`.
+        f(unsafe { &mut *base.ptr().add(tid) }, t);
+    });
 }
 
 impl EnginePool {
