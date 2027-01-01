@@ -583,29 +583,31 @@ type CancelHook = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
-    hooks: Mutex<(u64, Vec<(u64, CancelHook)>)>,
+    hooks: Mutex<Vec<Option<CancelHook>>>,
 }
 
 /// Unregisters a hook attached by [`CancelToken::on_cancel_scoped`] when dropped.
 #[must_use = "dropping the guard unregisters the cancellation hook"]
-pub struct CancelGuard {
-    inner: Option<Arc<CancelInner>>,
-    id: u64,
-}
+pub struct CancelGuard(Option<(Arc<CancelInner>, usize)>);
 
 impl std::fmt::Debug for CancelGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CancelGuard").field("active", &self.inner.is_some()).finish()
+        f.debug_struct("CancelGuard").field("active", &self.0.is_some()).finish()
     }
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            let mut guard = inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard.1.iter().position(|(id, _)| *id == self.id) {
-                let _ = guard.1.swap_remove(pos);
-            }
+        if let Some((inner, slot)) = self.0.take() {
+            let removed = {
+                let mut hooks = inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = hooks.get_mut(slot).and_then(Option::take);
+                while matches!(hooks.last(), Some(None)) {
+                    hooks.pop();
+                }
+                removed
+            };
+            drop(removed);
         }
     }
 }
@@ -627,11 +629,8 @@ impl CancelToken {
 
     pub fn cancel(&self) {
         if !self.0.cancelled.swap(true, Ordering::SeqCst) {
-            let hooks = {
-                let mut guard = self.0.hooks.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::take(&mut guard.1)
-            };
-            for (_, h) in hooks {
+            let hooks = std::mem::take(&mut *self.0.hooks.lock().unwrap_or_else(|e| e.into_inner()));
+            for h in hooks.into_iter().flatten() {
                 h();
             }
         }
@@ -645,20 +644,19 @@ impl CancelToken {
     /// returned guard unregisters the hook so reusing one token across many operations never
     /// retains stale closures.
     pub fn on_cancel_scoped(&self, f: impl FnOnce() + Send + 'static) -> CancelGuard {
-        if self.is_cancelled() {
-            f();
-            return CancelGuard { inner: None, id: 0 };
+        if !self.is_cancelled() {
+            let mut hooks = self.0.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.0.cancelled.load(Ordering::SeqCst) {
+                let slot = hooks.iter().position(Option::is_none).unwrap_or(hooks.len());
+                if slot == hooks.len() {
+                    hooks.push(Some(Box::new(f)));
+                } else {
+                    hooks[slot] = Some(Box::new(f));
+                }
+                return CancelGuard(Some((Arc::clone(&self.0), slot)));
+            }
         }
-        let mut guard = self.0.hooks.lock().unwrap_or_else(|e| e.into_inner());
-        if self.0.cancelled.load(Ordering::SeqCst) {
-            drop(guard);
-            f();
-            return CancelGuard { inner: None, id: 0 };
-        }
-        let id = guard.0;
-        guard.0 = guard.0.wrapping_add(1);
-        guard.1.push((id, Box::new(f)));
-        drop(guard);
-        CancelGuard { inner: Some(Arc::clone(&self.0)), id }
+        f();
+        CancelGuard(None)
     }
 }
