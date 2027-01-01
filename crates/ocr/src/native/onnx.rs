@@ -57,7 +57,7 @@ impl Tensor {
 
 pub(super) struct Graph<'a> { pub input: &'a str, pub output: &'a str, pub nodes: Vec<Node<'a>>, pub initializers: HashMap<&'a str, Tensor> }
 
-/// Parse an ONNX `ModelProto` (opset >= 11, single input/output) into a zero-copy `Graph`,
+/// Parse an ONNX `ModelProto` (opset 11..=19, single FLOAT input/output) into a zero-copy `Graph`,
 /// collapsing `Identity` chains and folding `Constant` tensors into `initializers`.
 #[inline(never)]
 pub(super) fn parse_onnx(bytes: &[u8]) -> Option<Graph<'_>> {
@@ -74,40 +74,61 @@ pub(super) fn parse_onnx(bytes: &[u8]) -> Option<Graph<'_>> {
         }
         Some(())
     })?;
-    if opset < 11 { return None; }
+    if !(11..=19).contains(&opset) { return None; }
 
     let (mut raw_nodes, mut initializers, mut inputs, mut outputs) = (Vec::new(), HashMap::new(), Vec::new(), Vec::new());
     Proto::scan(graph_bytes?, &mut |p, f, w| {
         match (f, w) {
             (1, 2) => raw_nodes.push(parse_node(p.bytes()?)?),
             (5, 2) => { let (k, t) = parse_tensor(p.bytes()?)?; initializers.insert(k, t); }
-            (11, 2) => inputs.push(parse_vi_name(p.bytes()?)?),
-            (12, 2) => outputs.push(parse_vi_name(p.bytes()?)?),
+            (11, 2) => inputs.push(parse_vi(p.bytes()?)?),
+            (12, 2) => outputs.push(parse_vi(p.bytes()?)?),
             (_, w) => p.skip(w)?,
         }
         Some(())
     })?;
 
-    let (mut alias, mut nodes): (Vec<(&str, &str)>, Vec<Node<'_>>) = (Vec::new(), Vec::with_capacity(raw_nodes.len()));
-    fn resolve<'a>(a: &[(&'a str, &'a str)], s: &str) -> Option<&'a str> { a.iter().rev().find_map(|&(k, v)| (k == s).then_some(v)) }
+    let (mut alias, mut nodes): (HashMap<&str, &str>, Vec<Node<'_>>) = (HashMap::new(), Vec::with_capacity(raw_nodes.len()));
     for mut n in raw_nodes {
-        if !alias.is_empty() { for inp in &mut n.inputs { if let Some(t) = resolve(&alias, inp) { *inp = t; } } }
-        if n.op_type == "Identity" { alias.push((n.output, n.inputs.pop()?)); }
+        if !alias.is_empty() { for inp in &mut n.inputs { if let Some(&t) = alias.get(*inp) { *inp = t; } } }
+        if n.op_type == "Identity" { alias.insert(n.output, n.inputs.pop()?); }
         else if n.op_type == "Constant" && let Some(i) = n.attrs.iter().rposition(|(k, _)| *k == "value") && matches!(n.attrs[i].1, AttrValue::Tensor(_)) {
             if let (_, AttrValue::Tensor(t)) = n.attrs.swap_remove(i) { initializers.insert(n.output, t); }
         } else { nodes.push(n); }
     }
-    if outputs.len() != 1 { return None; }
-    let (output, mut input) = (resolve(&alias, outputs[0]).unwrap_or(outputs[0]), None);
-    for name in inputs { if !initializers.contains_key(name) && input.replace(name).is_some() { return None; } }
+    if outputs.len() != 1 || !outputs[0].1 { return None; }
+    let (output, mut input) = (alias.get(outputs[0].0).copied().unwrap_or(outputs[0].0), None);
+    for (name, float_ok) in inputs {
+        if !initializers.contains_key(name) && (!float_ok || input.replace(name).is_some()) { return None; }
+    }
     Some(Graph { input: input?, output, nodes, initializers })
 }
 
 #[inline(never)]
-fn parse_vi_name(bytes: &[u8]) -> Option<&str> {
-    let mut name = "";
-    Proto::scan(bytes, &mut |q, f, w| { match (f, w) { (1, 2) => name = q.str()?, (_, w) => q.skip(w)? } Some(()) })?;
-    Some(name)
+fn parse_vi(bytes: &[u8]) -> Option<(&str, bool)> {
+    let (mut name, mut float_ok) = ("", true);
+    Proto::scan(bytes, &mut |q, f, w| {
+        match (f, w) {
+            (1, 2) => name = q.str()?,
+            (2, 2) => Proto::scan(q.bytes()?, &mut |t, tf, tw| {
+                match (tf, tw) {
+                    (1, 2) => Proto::scan(t.bytes()?, &mut |tt, ttf, ttw| {
+                        match (ttf, ttw) {
+                            (1, 0) => if tt.varint()? != 1 { float_ok = false; },
+                            (_, w) => tt.skip(w)?,
+                        }
+                        Some(())
+                    })?,
+                    (4 | 5 | 8 | 9, 2) => { float_ok = false; t.skip(tw)?; }
+                    (_, w) => t.skip(w)?,
+                }
+                Some(())
+            })?,
+            (_, w) => q.skip(w)?,
+        }
+        Some(())
+    })?;
+    Some((name, float_ok))
 }
 
 #[inline(never)]
@@ -118,7 +139,7 @@ fn parse_node(bytes: &[u8]) -> Option<Node<'_>> {
             (1, 2) => inputs.push(p.str()?),
             (2, 2) => { output = p.str()?; n_out += 1; }
             (4, 2) => op_type = p.str()?,
-            (5, 2) => if let Some(a) = parse_attribute(p.bytes()?)? { attrs.push(a); },
+            (5, 2) => attrs.push(parse_attribute(p.bytes()?)?),
             (7, 2) => if !p.bytes()?.is_empty() { return None; }, // Custom operator domain.
             (_, w) => p.skip(w)?,
         }
@@ -133,28 +154,29 @@ fn parse_node(bytes: &[u8]) -> Option<Node<'_>> {
 }
 
 #[inline(never)]
-fn parse_attribute(bytes: &[u8]) -> Option<Option<(&str, AttrValue<'_>)>> {
+fn parse_attribute(bytes: &[u8]) -> Option<(&str, AttrValue<'_>)> {
     let (mut name, mut attr_type, mut f_val, mut i_val, mut s_val, mut t_val, mut ints) = ("", 0i64, None, None, None, None, Vec::new());
     Proto::scan(bytes, &mut |p, f, w| {
         match (f, w) {
             (1, 2) => name = p.str()?, (2, 5) => f_val = Some(p.f32()?), (3, 0) => i_val = Some(p.varint()? as i64),
             (4, 2) => s_val = Some(p.bytes()?), (5, 2) => t_val = Some(parse_tensor(p.bytes()?)?.1),
-            (7, 2) => if !p.bytes()?.len().is_multiple_of(4) { return None; },
             (8, w @ (0 | 2)) => p.varints(w, &mut |v| { ints.push(v as i64); Some(()) })?,
             (20, 0) => attr_type = p.varint()? as i64,
+            // Reject unsupported attribute payload fields (graph, floats, strings, tensors, graphs, type_proto, ref, sparse).
+            (6 | 7 | 9 | 10 | 11 | 14 | 15 | 21 | 22 | 23, _) => return None,
             (_, w) => p.skip(w)?,
         }
         Some(())
     })?;
     let t = if attr_type != 0 { attr_type }
         else if f_val.is_some() { 1 } else if i_val.is_some() { 2 } else if s_val.is_some() { 3 }
-        else if t_val.is_some() { 4 } else if !ints.is_empty() { 7 } else { return Some(None); };
+        else if t_val.is_some() { 4 } else if !ints.is_empty() { 7 } else { return None; };
     let val = match t {
         1 => AttrValue::Float(f_val.unwrap_or(0.0)), 2 => AttrValue::Int(i_val.unwrap_or(0)),
         3 => AttrValue::String(std::str::from_utf8(s_val.unwrap_or(&[])).ok()?), 4 => AttrValue::Tensor(t_val?),
-        7 => AttrValue::Ints(ints), _ => return Some(None),
+        7 => AttrValue::Ints(ints), _ => return None,
     };
-    Some(Some((name, val)))
+    Some((name, val))
 }
 
 fn decode_raw<const N: usize, T>(raw: &[u8], expected: usize, f: impl Fn([u8; N]) -> T) -> Option<Vec<T>> {

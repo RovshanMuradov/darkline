@@ -55,12 +55,17 @@ impl Drop for AlignedBuf {
 #[inline(never)]
 pub(crate) fn physical_cores() -> usize {
     #[cfg(target_arch = "wasm32")] { 1 }
-    #[cfg(target_os = "android")] { 2 }
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    // Cap mobile big.LITTLE SoCs at 2 threads to avoid E-core stragglers and thermal throttling.
+    #[cfg(any(target_os = "android", target_os = "ios"))] { 2 }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     {
         let avail = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         #[cfg(target_os = "linux")]
         if let Some(n) = linux_physical_cores() { return n.min(avail).clamp(1, 16); }
+        #[cfg(target_os = "macos")]
+        if let Some(n) = macos_physical_cores() { return n.min(avail).clamp(1, 16); }
+        #[cfg(windows)]
+        if let Some(n) = windows_physical_cores() { return n.min(avail).clamp(1, 16); }
         avail.clamp(1, 16)
     }
 }
@@ -71,10 +76,62 @@ fn linux_physical_cores() -> Option<usize> {
     for e in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         if e.file_name().to_str().and_then(|s| s.strip_prefix("cpu")).is_none_or(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())) { continue; }
         let id = |f| std::fs::read_to_string(e.path().join("topology").join(f)).ok()?.trim().parse::<u32>().ok();
-        let pair = (id("physical_package_id")?, id("core_id")?);
+        // Offline CPUs omit `topology/{physical_package_id,core_id}`; skip them instead of aborting.
+        let (Some(pkg), Some(core)) = (id("physical_package_id"), id("core_id")) else { continue; };
+        let pair = (pkg, core);
         if !cores.contains(&pair) { cores.push(pair); }
     }
     (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_physical_cores() -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
+    }
+    let (mut count, mut size): (c_int, usize) = (0, size_of::<c_int>());
+    // SAFETY: `c"hw.physicalcpu"` is NUL-terminated; `count` has `size` writable bytes.
+    let rc = unsafe { sysctlbyname(c"hw.physicalcpu".as_ptr(), std::ptr::from_mut(&mut count).cast(), &mut size, std::ptr::null_mut(), 0) };
+    (rc == 0 && size == size_of::<c_int>() && count > 0).then_some(count as usize)
+}
+
+#[cfg(windows)]
+fn windows_physical_cores() -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, returned_length: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut len: u32 = 0;
+    // SAFETY: null buffer with `len = 0` queries the required byte length.
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) } != 0
+        || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER
+        || len == 0
+        || len > 16 * 1024 * 1024
+    {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(size_of::<u64>())];
+    let mut out_len = (buf.len() * size_of::<u64>()) as u32;
+    // SAFETY: `buf` is 8-byte aligned and writable for `out_len` bytes.
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast(), &mut out_len) } == 0 {
+        return None;
+    }
+    let byte_len = (out_len as usize).min(buf.len() * size_of::<u64>());
+    // SAFETY: `buf` is initialized `u64` memory of at least `byte_len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), byte_len) };
+    let (mut off, mut cores) = (0usize, 0usize);
+    while off + 8 <= bytes.len() {
+        let rel = u32::from_ne_bytes(bytes[off..off + 4].try_into().ok()?);
+        let sz = u32::from_ne_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        if sz < 8 || sz > bytes.len() - off { return None; }
+        if rel == RELATION_PROCESSOR_CORE { cores += 1; }
+        off += sz;
+    }
+    (cores > 0).then_some(cores)
 }
 
 // ---------- EnginePool (Lock-Free Dekker Fast Path) ----------
@@ -82,9 +139,13 @@ fn linux_physical_cores() -> Option<usize> {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex};
     use std::thread::JoinHandle;
+
+    /// ~40 us spin window so consecutive CNN layers wake/complete in ~0.2 us with zero syscalls,
+    /// while stragglers or idle gaps park cleanly on condvars instead of burning CPU.
+    const SPIN_ITERS: usize = 4000;
 
     thread_local! {
         static IN_POOL: Cell<bool> = const { Cell::new(false) };
@@ -100,17 +161,25 @@ mod imp {
         panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     }
 
+    #[repr(align(64))]
     #[derive(Default)]
-    struct SharedPool {
+    struct WorkerSlot {
         epoch: AtomicUsize,
-        parked: AtomicUsize,
-        /// Lives on the heap-allocated `SharedPool` (outliving every worker) so the final worker's
-        /// `Release` decrement never holds a live reference into the caller's stack-allocated `Job`.
-        active_workers: AtomicUsize,
-        job: AtomicPtr<Job>,
-        shutdown: AtomicBool,
+        parked: AtomicBool,
         wake_lock: Mutex<()>,
         wake_cv: Condvar,
+    }
+
+    struct SharedPool {
+        slots: Box<[WorkerSlot]>,
+        /// Lives on the heap-allocated `SharedPool` (outliving every worker) so the final worker's
+        /// `SeqCst` decrement never holds a live reference into the caller's stack-allocated `Job`.
+        active_workers: AtomicUsize,
+        t0_parked: AtomicBool,
+        done_lock: Mutex<()>,
+        done_cv: Condvar,
+        job: AtomicPtr<Job>,
+        shutdown: AtomicBool,
     }
 
     pub(crate) struct EnginePool {
@@ -122,10 +191,21 @@ mod imp {
     impl EnginePool {
         #[inline(never)]
         pub fn new(threads: usize) -> Self {
-            let (shared, mut workers) = (Arc::new(SharedPool::default()), Vec::new());
-            for tid in 1..threads.min(64) {
+            let max_workers = threads.clamp(1, 64) - 1;
+            let slots: Box<[WorkerSlot]> = (0..max_workers).map(|_| WorkerSlot::default()).collect();
+            let shared = Arc::new(SharedPool {
+                slots,
+                active_workers: AtomicUsize::new(0),
+                t0_parked: AtomicBool::new(false),
+                done_lock: Mutex::new(()),
+                done_cv: Condvar::new(),
+                job: AtomicPtr::new(std::ptr::null_mut()),
+                shutdown: AtomicBool::new(false),
+            });
+            let mut workers = Vec::with_capacity(max_workers);
+            for slot_idx in 0..max_workers {
                 let s = shared.clone();
-                let Ok(w) = std::thread::Builder::new().spawn(move || worker_loop(tid, &s)) else { break };
+                let Ok(w) = std::thread::Builder::new().spawn(move || worker_loop(slot_idx, &s)) else { break };
                 workers.push(w);
             }
             Self { shared, dispatch_lock: Mutex::new(()), workers }
@@ -146,14 +226,42 @@ mod imp {
             && let Some(guard) = if blocking { Some(unpoison(p.dispatch_lock.lock())) } else { p.dispatch_lock.try_lock().ok() }
         {
             let prev = IN_POOL.with(|c| c.replace(true));
+            let n_wake = (tasks - 1).min(p.workers.len());
             let job = Job { func, data, scratch, next_task: AtomicUsize::new(0), num_tasks: tasks, panic: Mutex::new(None) };
-            p.shared.active_workers.store(p.workers.len(), Ordering::Relaxed);
+            p.shared.active_workers.store(n_wake, Ordering::Relaxed);
             p.shared.job.store(std::ptr::from_ref(&job).cast_mut(), Ordering::Release);
-            p.shared.epoch.fetch_add(1, Ordering::SeqCst);
-            // Lock-free Dekker fast path: skip mutex/futex when all workers are spinning.
-            if p.shared.parked.load(Ordering::SeqCst) > 0 { let _g = unpoison(p.shared.wake_lock.lock()); p.shared.wake_cv.notify_all(); }
+            // Wake only workers `0..n_wake`; idle workers stay parked with zero syscalls.
+            let active_slots = &p.shared.slots[..n_wake];
+            for slot in active_slots {
+                let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
+                slot.epoch.store(next, Ordering::Release);
+            }
+            // Dekker fence paired with `worker_loop`: skips mutex/futex for every spinning worker.
+            fence(Ordering::SeqCst);
+            for slot in active_slots {
+                if slot.parked.load(Ordering::Relaxed) {
+                    let _g = unpoison(slot.wake_lock.lock());
+                    slot.wake_cv.notify_one();
+                }
+            }
             run_tasks(0, &job);
-            while p.shared.active_workers.load(Ordering::Acquire) != 0 { std::hint::spin_loop(); }
+            if p.shared.active_workers.load(Ordering::Acquire) != 0 {
+                for _ in 0..SPIN_ITERS {
+                    if p.shared.active_workers.load(Ordering::Acquire) == 0 { break; }
+                    std::hint::spin_loop();
+                }
+                if p.shared.active_workers.load(Ordering::Acquire) != 0 {
+                    // Dekker sleep paired with final worker's `active_workers.fetch_sub(1, SeqCst)`.
+                    p.shared.t0_parked.store(true, Ordering::SeqCst);
+                    if p.shared.active_workers.load(Ordering::SeqCst) != 0 {
+                        let mut g = unpoison(p.shared.done_lock.lock());
+                        while p.shared.active_workers.load(Ordering::Acquire) != 0 {
+                            g = unpoison(p.shared.done_cv.wait(g));
+                        }
+                    }
+                    p.shared.t0_parked.store(false, Ordering::Relaxed);
+                }
+            }
             p.shared.job.store(std::ptr::null_mut(), Ordering::Release);
             IN_POOL.with(|c| c.set(prev));
             drop(guard);
@@ -175,21 +283,27 @@ mod imp {
         }
     }
 
-    fn worker_loop(tid: usize, shared: &SharedPool) {
+    fn worker_loop(slot_idx: usize, shared: &SharedPool) {
         IN_POOL.with(|c| c.set(true));
-        let mut seen = 0usize;
+        let (tid, slot, mut seen) = (slot_idx + 1, &shared.slots[slot_idx], 0usize);
         loop {
-            // Spin ~40 us so consecutive layers wake in ~0.2 us with zero syscalls.
-            let mut cur = shared.epoch.load(Ordering::Acquire);
-            for _ in 0..4000 { if cur != seen { break; } std::hint::spin_loop(); cur = shared.epoch.load(Ordering::Acquire); }
+            let mut cur = slot.epoch.load(Ordering::Acquire);
+            for _ in 0..SPIN_ITERS {
+                if cur != seen { break; }
+                std::hint::spin_loop();
+                cur = slot.epoch.load(Ordering::Acquire);
+            }
             if cur == seen {
-                shared.parked.fetch_add(1, Ordering::SeqCst);
-                cur = shared.epoch.load(Ordering::SeqCst);
+                slot.parked.store(true, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+                cur = slot.epoch.load(Ordering::Acquire);
                 if cur == seen {
-                    let mut g = unpoison(shared.wake_lock.lock());
-                    while { cur = shared.epoch.load(Ordering::SeqCst); cur == seen } { g = unpoison(shared.wake_cv.wait(g)); }
+                    let mut g = unpoison(slot.wake_lock.lock());
+                    while { cur = slot.epoch.load(Ordering::Acquire); cur == seen } {
+                        g = unpoison(slot.wake_cv.wait(g));
+                    }
                 }
-                shared.parked.fetch_sub(1, Ordering::SeqCst);
+                slot.parked.store(false, Ordering::Relaxed);
             }
             seen = cur;
             if shared.shutdown.load(Ordering::Acquire) { break; }
@@ -197,7 +311,10 @@ mod imp {
             if !ptr.is_null() {
                 run_tasks(tid, unsafe { &*ptr });
                 // `&Job` is dead before signaling completion on heap-owned `shared.active_workers`.
-                shared.active_workers.fetch_sub(1, Ordering::Release);
+                if shared.active_workers.fetch_sub(1, Ordering::SeqCst) == 1 && shared.t0_parked.load(Ordering::SeqCst) {
+                    let _g = unpoison(shared.done_lock.lock());
+                    shared.done_cv.notify_one();
+                }
             }
         }
     }
@@ -206,8 +323,16 @@ mod imp {
         #[inline(never)]
         fn drop(&mut self) {
             self.shared.shutdown.store(true, Ordering::Release);
-            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
-            { let _g = unpoison(self.shared.wake_lock.lock()); self.shared.wake_cv.notify_all(); }
+            let slots = &self.shared.slots[..self.workers.len()];
+            for slot in slots {
+                let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
+                slot.epoch.store(next, Ordering::Release);
+            }
+            fence(Ordering::SeqCst);
+            for slot in slots {
+                let _g = unpoison(slot.wake_lock.lock());
+                slot.wake_cv.notify_one();
+            }
             for h in self.workers.drain(..) { let _ = h.join(); }
         }
     }

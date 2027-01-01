@@ -126,13 +126,14 @@ fn match_ct2x2<'a>(c: &Cursor<'a>, inp: &str, ic: usize, oc: usize) -> Option<(&
 }
 
 #[inline(never)]
-fn match_resize_nearest<'a>(c: &Cursor<'a>, inp: &str, scale: f32) -> Option<&'a str> {
+pub(super) fn match_resize_nearest<'a>(c: &Cursor<'a>, inp: &str, scale: f32) -> Option<&'a str> {
     let n = c.next_op("Resize")?;
     let roi_ok = n.inputs[1].is_empty() || c.graph.initializers.get(n.inputs[1]).is_some_and(|t| t.dims == [0]);
     (n.inputs.len() == 3 && n.inputs[0] == inp && roi_ok && n.attr_s("mode") == Some("nearest")
         && n.attr_s("coordinate_transformation_mode") == Some("asymmetric")
         && n.attr_s("nearest_mode") == Some("floor")
         && n.attr_i("exclude_outside").unwrap_or(0) == 0 && n.attr_i("antialias").unwrap_or(0) == 0
+        && !n.has_attr("axes")
         && c.init_f32_1d(n.inputs[2], 4)? == [1.0, 1.0, scale, scale])
     .then_some(n.output)
 }
@@ -215,10 +216,12 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
 }
 
 impl NativeDetModel {
-    /// Run full PP-OCRv6 detector directly from `ImageRef<'_>` at validated `size`,
-    /// returning `[h * w]` probability map stored in lifetime-aliased `arena.p[0]`.
+    /// Run full PP-OCRv6 detector directly from `ImageRef<'_>` at validated `size`, checking
+    /// `cancel` between the stem, each backbone stage, FPN, and DB head, and returning `[h * w]`
+    /// probability map stored in lifetime-aliased `arena.p[0]`.
     #[inline(never)]
-    pub fn run<'a>(&self, pool: &EnginePool, img: ImageRef<'_>, size: DetSize, arena: &'a mut DetArena) -> &'a [f32] {
+    pub(crate) fn run<'a>(&self, pool: &EnginePool, img: ImageRef<'_>, size: DetSize, arena: &'a mut DetArena, cancel: &crate::CancelToken) -> Result<&'a [f32], OcrError> {
+        cancel.check()?;
         arena.ensure_scratch(pool.num_threads());
         let (h, w) = (size.h(), size.w());
         let (hw4, c1) = (Hw::new(h / 4, w / 4), self.stem.conv4.w.n);
@@ -230,6 +233,7 @@ impl NativeDetModel {
         pool.par_for_with(&mut arena.scratch, hw4.h.div_ceil(16), |sc, si| {
             unsafe { self.stem.run_tile(StemInput::Image(&plan), (si * 16)..(si * 16 + 16).min(hw4.h), 0..hw4.w, out_addr as *mut f32, sc) };
         });
+        cancel.check()?;
 
         // 2. Backbone stages 0..4 (zero `std::mem::swap` preserves `DetArena` tap capacities).
         let (mut stage_gaps, mut dims) = ([[0.0f32; GAP_CHANNELS]; 4], [Hw::new(0, 0); 4]);
@@ -237,6 +241,7 @@ impl NativeDetModel {
             let (prev, rest) = arena.p.split_at_mut(st);
             let (prev_tap, in_hw, c_out) = ((st > 0).then(|| &prev[st - 1]), if st == 0 { hw4 } else { dims[st - 1] }, self.stages[st].lateral.w.k);
             dims[st] = run_stage(pool, &self.stages[st].blocks, prev_tap, &mut arena.a, &mut arena.b, &mut rest[0], in_hw, &mut stage_gaps[st][..c_out], &mut arena.scratch);
+            cancel.check()?;
         }
         let [d0, d1, d2, d3] = dims;
         debug_assert_eq!(dims, [hw4, Hw::new(hw4.h / 2, hw4.w / 2), Hw::new(hw4.h / 4, hw4.w / 4), Hw::new(hw4.h / 8, hw4.w / 8)]);
@@ -268,6 +273,7 @@ impl NativeDetModel {
         compute_fused_lat_dw_gap_exact(pool, arena.p[0].as_slice(), d0, scaled_lat, arena.b.as_slice(), d1, &head.dw, pad, &mut gap_dw[..fpn_c], &mut arena.scratch);
         let scaled_pw = head.proj.scale_into(&gap_dw[..fpn_c], &mut arena.scaled_pw);
         fused_lat_up2_pan_head(pool, arena.p[0].as_slice(), d0, scaled_lat, arena.b.as_slice(), d1, &head.dw, pad, scaled_pw, pan2_out, &mut arena.scratch);
+        cancel.check()?;
 
         // 4. L2-Tiled Fused DB Head: pan5..pan2 (`p[3..1], a`) -> `prob[h * w]` in dead `arena.p[0]`.
         let (c_head, cat_c, epi_hc) = (self.head_conv.w.n, 4 * self.head_conv.w.n, self.head_conv.epi(Activation::Relu));
@@ -295,7 +301,8 @@ impl NativeDetModel {
                 }
             }
         });
-        &arena.p[0].as_slice()[..h * w]
+        cancel.check()?;
+        Ok(&arena.p[0].as_slice()[..h * w])
     }
 }
 

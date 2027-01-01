@@ -65,9 +65,9 @@ fn up_coord(o: usize, scale: f32, lim: u32) -> (u32, u32, f32) {
 
 #[cfg(feature = "paddle")]
 #[inline]
-fn div_box(a: [u32; 3], n: usize) -> [usize; 3] {
-    if n <= 32 { let rc = RECIP_LUT[n]; a.map(|v| (((v as u64 * rc) >> 32) as u8) as usize) }
-    else { let nu = n as u32; a.map(|v| ((v / nu) as u8) as usize) }
+fn div_box(a: [u64; 3], n: usize) -> [usize; 3] {
+    if n <= 32 { let rc = RECIP_LUT[n]; a.map(|v| (((v * rc) >> 32) as u8) as usize) }
+    else { let nu = n as u64; a.map(|v| ((v / nu) as u8) as usize) }
 }
 
 #[cfg(feature = "paddle")]
@@ -82,34 +82,47 @@ pub(crate) struct ResizePlan<'a> {
     img: ImageRef<'a>,
     dst_w: usize,
     dst_h: usize,
+    x_off: usize,
     kind: ResizeKind,
 }
 
 #[cfg(feature = "paddle")]
 impl<'a> ResizePlan<'a> {
     pub fn new(img: ImageRef<'a>, dst_w: NonZeroUsize, dst_h: NonZeroUsize) -> Self {
+        Self::new_x_range(img, dst_w, dst_h, 0..dst_w.get())
+    }
+
+    pub fn new_x_range(img: ImageRef<'a>, dst_w: NonZeroUsize, dst_h: NonZeroUsize, x_range: Range<usize>) -> Self {
         let (dst_w, dst_h) = (dst_w.get(), dst_h.get());
+        assert!(x_range.start <= x_range.end && x_range.end <= dst_w);
         let (sx, sy) = (img.width as f32 / dst_w as f32, img.height as f32 / dst_h as f32);
         let kind = if sx > 1.0 || sy > 1.0 {
-            ResizeKind::Down { sy, x_bounds: (0..dst_w).map(|ox| box_span(ox, sx, img.width)).collect() }
+            ResizeKind::Down { sy, x_bounds: x_range.clone().map(|ox| box_span(ox, sx, img.width)).collect() }
         } else {
-            ResizeKind::Up { sy, x_axis: BilerpAxis::new(img.width, dst_w, sx) }
+            ResizeKind::Up { sy, x_axis: BilerpAxis::new_range(img.width, x_range.clone(), sx) }
         };
-        Self { img, dst_w, dst_h, kind }
+        Self { img, dst_w, dst_h, x_off: x_range.start, kind }
     }
 
     #[inline] pub fn dst_w(&self) -> usize { self.dst_w }
     #[inline] pub fn dst_h(&self) -> usize { self.dst_h }
 
+    #[inline]
+    fn local_range(&self, x_range: Range<usize>) -> Range<usize> {
+        debug_assert!(x_range.start >= self.x_off && x_range.end <= self.dst_w);
+        (x_range.start - self.x_off)..(x_range.end - self.x_off)
+    }
+
     #[cold] #[inline(never)]
     fn write_rgb_row_slow(&self, oy: usize, x_range: Range<usize>, dst: &mut [[u8; 3]]) {
+        let local = self.local_range(x_range);
         match &self.kind {
             ResizeKind::Down { sy, x_bounds } => {
                 let (y0u, y1u) = box_span(oy, *sy, self.img.height);
-                for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[x_range]) {
-                    let mut a = [0u32; 3];
+                for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[local]) {
+                    let mut a = [0u64; 3];
                     for y in y0u..y1u {
-                        for x in bx0..bx1 { let p = self.img.rgb(x as u32, y as u32); for c in 0..3 { a[c] += p[c] as u32; } }
+                        for x in bx0..bx1 { let p = self.img.rgb(x as u32, y as u32); for c in 0..3 { a[c] += p[c] as u64; } }
                     }
                     *out = div_box(a, (bx1 - bx0) * (y1u - y0u)).map(|v| v as u8);
                 }
@@ -117,7 +130,7 @@ impl<'a> ResizePlan<'a> {
             ResizeKind::Up { sy, x_axis } => {
                 let (y0, y1, ty) = up_coord(oy, *sy, self.img.height);
                 let omt_y = 1.0 - ty;
-                for (out, ox) in dst.iter_mut().zip(x_range) {
+                for (out, ox) in dst.iter_mut().zip(local) {
                     let (ax0, ax1, txv) = x_axis.tap(ox);
                     let omt_x = 1.0 - txv;
                     let (p00, p10, p01, p11) = (self.img.rgb(ax0, y0), self.img.rgb(ax1, y0), self.img.rgb(ax0, y1), self.img.rgb(ax1, y1));
@@ -129,21 +142,49 @@ impl<'a> ResizePlan<'a> {
 
     #[inline]
     fn box_avg(rsum: &[[u32; 4]], bx0: usize, bx1: usize, sx0: usize, dy: usize) -> [usize; 3] {
-        let mut a = [0u32; 3];
-        for px in &rsum[bx0 - sx0..bx1 - sx0] { for c in 0..3 { a[c] += px[c]; } }
+        let mut a = [0u64; 3];
+        for px in &rsum[bx0 - sx0..bx1 - sx0] { for c in 0..3 { a[c] += px[c] as u64; } }
         div_box(a, (bx1 - bx0) * dy)
     }
 
     fn down_opaque_row<'s>(&self, oy: usize, x_range: Range<usize>, row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
         let ResizeKind::Down { sy, x_bounds } = &self.kind else { return None };
+        let local = self.local_range(x_range);
         let (y0u, y1u) = box_span(oy, *sy, self.img.height);
-        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[x_range.start].0, x_bounds[x_range.end - 1].1);
+        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[local.start].0, x_bounds[local.end - 1].1);
+        if dy > (u32::MAX / 255) as usize { return None; }
         let span = sx1 - sx0;
-        if dy > 8 { return None; }
-        let mut rows = [&[][..]; 8];
-        for (ri, y) in (y0u..y1u).enumerate() { let b = y * self.img.stride + sx0 * 4; rows[ri] = &self.img.data[b..b + span * 4]; }
         row_sum.resize(span, [0; 4]);
-        simd_img::accumulate_rgba_rows_if_opaque(&rows[..dy], span, &mut row_sum[..span]).then_some((sx0, dy, &row_sum[..span]))
+        // Chunk by 8 rows to stay within hardware stream-prefetcher and L1 dTLB limits on wide images.
+        let mut rows = [&[][..]; 8];
+        let mut y = y0u;
+        while y < y1u {
+            let chunk = (y1u - y).min(rows.len());
+            for (ri, slot) in rows[..chunk].iter_mut().enumerate() {
+                let b = (y + ri) * self.img.stride + sx0 * 4;
+                *slot = &self.img.data[b..b + span * 4];
+            }
+            let ok = if y == y0u {
+                simd_img::accumulate_rgba_rows_if_opaque(&rows[..chunk], span, &mut row_sum[..span])
+            } else {
+                simd_img::accumulate_rgba_rows_add_if_opaque(&rows[..chunk], span, &mut row_sum[..span])
+            };
+            if !ok { return None; }
+            y += chunk;
+        }
+        Some((sx0, dy, &row_sum[..span]))
+    }
+
+    fn write_rgb_row(&self, oy: usize, x_range: Range<usize>, dst: &mut [[u8; 3]], row_sum: &mut Vec<[u32; 4]>) {
+        if x_range.is_empty() { return; }
+        if let (ResizeKind::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&self.kind, self.down_opaque_row(oy, x_range.clone(), row_sum)) {
+            let local = self.local_range(x_range);
+            for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[local]) {
+                *out = Self::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8);
+            }
+        } else {
+            self.write_rgb_row_slow(oy, x_range, dst);
+        }
     }
 
     /// Resized & ImageNet-BGR-LUT-normalized NHWC row slice `x_range` of row `oy`
@@ -152,10 +193,11 @@ impl<'a> ResizePlan<'a> {
     pub fn emit_bgr_nhwc_row_range(&self, oy: usize, x_range: Range<usize>, out_bgr: &mut [f32], row_sum_scratch: &mut Vec<[u32; 4]>) {
         if x_range.is_empty() { return; }
         let lut = &IMAGENET_BGR_LUT;
+        let local = self.local_range(x_range.clone());
         match &self.kind {
             ResizeKind::Down { x_bounds, .. } => {
                 if let Some((sx0, dy, rsum)) = self.down_opaque_row(oy, x_range.clone(), row_sum_scratch) {
-                    for (dst, &(bx0, bx1)) in out_bgr[..x_range.len() * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[x_range]) {
+                    for (dst, &(bx0, bx1)) in out_bgr[..x_range.len() * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[local]) {
                         let [r, g, b] = Self::box_avg(rsum, bx0, bx1, sx0, dy);
                         *dst = [lut[0][b], lut[1][g], lut[2][r]];
                     }
@@ -165,7 +207,7 @@ impl<'a> ResizePlan<'a> {
             ResizeKind::Up { sy, x_axis } => {
                 let (y0, y1, ty) = up_coord(oy, *sy, self.img.height);
                 if simd_img::resize_up_rgba_to_bgr_if_opaque(
-                    self.img.row(y0), self.img.row(y1), x_axis, x_range.clone(), ty, lut, out_bgr,
+                    self.img.row(y0), self.img.row(y1), x_axis, local, ty, lut, out_bgr,
                 ) { return; }
             }
         }
@@ -297,18 +339,41 @@ impl<'a> ImageRef<'a> {
     #[cfg(feature = "paddle")]
     #[inline(never)]
     pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
-        let (nw, nh) = (w as usize, h as usize);
+        self.resize_rgb_region_in(w, h, 0, 0, w, h, WorkPool::NONE)
+    }
+
+    /// Resize to `rw` x `rh` RGB and compute only the `(ox..ox+cw, oy..oy+ch)` window
+    /// (bit-exact with cropping [`ImageRef::resize_rgb`], without full-width allocations).
+    #[cfg(feature = "paddle")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resize_rgb_region_in(&self, rw: u32, rh: u32, ox: u32, oy: u32, cw: u32, ch: u32, pool: WorkPool<'_>) -> Vec<[u8; 3]> {
+        assert!(ox <= rw && cw <= rw - ox && oy <= rh && ch <= rh - oy, "resize region out of bounds");
+        let (nw, nh) = (cw as usize, ch as usize);
         let mut out = vec![[0u8; 3]; nw.checked_mul(nh).expect("resize dimensions overflow")];
-        if let (Some(dw), Some(dh)) = (NonZeroUsize::new(nw), NonZeroUsize::new(nh)) {
-            let (plan, mut row_sum) = (self.resize_plan(dw, dh), Vec::new());
-            for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
-                if let (ResizeKind::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&plan.kind, plan.down_opaque_row(oy, 0..nw, &mut row_sum)) {
-                    for (dst, &(bx0, bx1)) in row.iter_mut().zip(x_bounds) { *dst = ResizePlan::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8); }
-                } else {
-                    plan.write_rgb_row_slow(oy, 0..nw, row);
-                }
-            }
+        if nw == 0 || nh == 0 {
+            return out;
         }
+        let (dw, dh) = (NonZeroUsize::new(rw as usize).unwrap(), NonZeroUsize::new(rh as usize).unwrap());
+        let x_range = ox as usize..ox as usize + nw;
+        let plan = ResizePlan::new_x_range(*self, dw, dh, x_range.clone());
+        let work = match &plan.kind {
+            ResizeKind::Down { sy, x_bounds } => {
+                let (y0, _) = box_span(oy as usize, *sy, self.height);
+                let (_, y1) = box_span(oy as usize + nh - 1, *sy, self.height);
+                (x_bounds[nw - 1].1 - x_bounds[0].0).saturating_mul(y1 - y0)
+            }
+            ResizeKind::Up { .. } => nw.saturating_mul(nh),
+        };
+        let (dst_addr, oy0) = (out.as_mut_ptr() as usize, oy as usize);
+        pool.try_par_ranges(work >= 262_144, nh, 8, 1, |ry0, ry1| {
+            let mut row_sum = Vec::new();
+            for ry in ry0..ry1 {
+                // SAFETY: `try_par_ranges` partitions `0..nh` into disjoint row ranges.
+                let row = unsafe { std::slice::from_raw_parts_mut((dst_addr as *mut [u8; 3]).add(ry * nw), nw) };
+                plan.write_rgb_row(oy0 + ry, x_range.clone(), row, &mut row_sum);
+            }
+        });
         out
     }
 
@@ -616,5 +681,75 @@ impl GrayImage {
         let top = self.get(x0, y0) as f32 * (1.0 - tx) + self.get(x1, y0) as f32 * tx;
         let bot = self.get(x0, y1) as f32 * (1.0 - tx) + self.get(x1, y1) as f32 * tx;
         top * (1.0 - ty) + bot * ty
+    }
+}
+
+#[cfg(all(test, feature = "paddle"))]
+mod tests {
+    use super::*;
+
+    fn synthetic_rgba(w: u32, h: u32, with_alpha: bool) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let a = if with_alpha && (x + y) % 19 == 0 { 128 } else { 255 };
+                buf.extend_from_slice(&[((x * 17 + y * 5) % 256) as u8, ((x * 7 + y * 29) % 256) as u8, ((x * 3 + y * 11) % 256) as u8, a]);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn resize_rgb_region_matches_resize_rgb_crop_and_handles_narrow_strips() {
+        let cases = [
+            // Downscale dy=5, dy=10 (>8), dy=21 (>8), dy=37 (>32 multi-chunk), upscale, and narrow strip.
+            (250u32, 250u32, 50u32, 50u32, 7u32, 6u32, 31u32, 29u32),
+            (300, 300, 30, 30, 4, 5, 21, 19),
+            (420, 420, 20, 20, 2, 3, 15, 14),
+            (370, 370, 10, 10, 1, 2, 8, 6),
+            (100, 100, 256, 256, 16, 16, 224, 224),
+            (200, 1, 512, 26, 128, 3, 224, 20),
+        ];
+        for with_alpha in [false, true] {
+            for (sw, sh, rw, rh, ox, oy, cw, ch) in cases {
+                let rgba = synthetic_rgba(sw, sh, with_alpha);
+                let img = ImageRef::new(&rgba, sw, sh, sw as usize * 4).unwrap();
+                let full = img.resize_rgb(rw, rh);
+                let region = img.resize_rgb_region_in(rw, rh, ox, oy, cw, ch, WorkPool::NONE);
+                assert_eq!(region.len(), (cw * ch) as usize);
+                // Also verify against the scalar slow oracle directly (covers dy > 8 SIMD path).
+                let plan = ResizePlan::new_x_range(
+                    img,
+                    NonZeroUsize::new(rw as usize).unwrap(),
+                    NonZeroUsize::new(rh as usize).unwrap(),
+                    ox as usize..(ox + cw) as usize,
+                );
+                let mut slow_row = vec![[0u8; 3]; cw as usize];
+                for y in 0..ch {
+                    plan.write_rgb_row_slow((oy + y) as usize, ox as usize..(ox + cw) as usize, &mut slow_row);
+                    let got_row = &region[y as usize * cw as usize..(y as usize + 1) * cw as usize];
+                    let full_row = &full[(oy + y) as usize * rw as usize + ox as usize..(oy + y) as usize * rw as usize + (ox + cw) as usize];
+                    assert_eq!(got_row, full_row, "region vs full ({sw}x{sh} -> {rw}x{rh}, alpha={with_alpha}, y={y})");
+                    assert_eq!(got_row, slow_row.as_slice(), "region vs slow ({sw}x{sh} -> {rw}x{rh}, alpha={with_alpha}, y={y})");
+                }
+            }
+        }
+
+        // Extreme narrow strip (20_000 x 1 -> rw=5_120_000, rh=256): center 224x224 crop allocates ~150 KiB, not 3.66 GiB.
+        let mut strip = vec![255u8; 20_000 * 4];
+        for x in 0..20_000usize {
+            strip[x * 4] = (x % 251) as u8;
+            strip[x * 4 + 1] = ((x / 3) % 251) as u8;
+            strip[x * 4 + 2] = ((x / 7) % 251) as u8;
+        }
+        let img = ImageRef::new(&strip, 20_000, 1, 20_000 * 4).unwrap();
+        let (rw, rh) = (5_120_000u32, 256u32);
+        let (ox, oy) = ((rw - 224) / 2, (rh - 224) / 2);
+        let crop = img.resize_rgb_region_in(rw, rh, ox, oy, 224, 224, WorkPool::NONE);
+        assert_eq!(crop.len(), 224 * 224);
+        // Every row of a height-1 strip is identical.
+        for y in 1..224 {
+            assert_eq!(&crop[y * 224..(y + 1) * 224], &crop[..224]);
+        }
     }
 }

@@ -270,12 +270,12 @@ fn checkasm_pool_dual_ct_ln_mha_ffn_ctc() {
             assert_close(&prob_sc, &prob_ref, 2e-5, "dual_ct_nchw");
         }
     }}
-    // LayerNorm & SVTR MHA (`hd=15` AVX2 + `hd=11` scalar)
+    // LayerNorm & SVTR MHA (`hd=15`/`hd=11` d_pad=16 AVX2 + `hd=8` d_pad=8 scalar)
     for &d in &[13usize, 120] {
         let (rows, inp, gamma, beta) = (11, rng.sym(11 * d, 2.0), rng.vec(d, 0.5, 1.5), rng.sym(d, 0.5));
         cmp_close(rows * d, 2, 2e-5, "layernorm", |o| layernorm_rows(&inp, rows, d, &gamma, &beta, 1e-5, o), |o| layernorm_rows_scalar(&inp, rows, d, &gamma, &beta, 1e-5, o));
     }
-    for &(heads, hd) in &[(8usize, 15), (3, 11)] {
+    for &(heads, hd) in &[(8usize, 15), (3, 11), (4, 8)] {
         let (b, t, c, scale, d_pad, qkv) = (2, 13, heads * hd, 1.0 / (hd as f32).sqrt(), hd.div_ceil(8) * 8, rng.sym(2 * 13 * 3 * heads * hd, 0.6));
         let buf = scratch[0].buf_c.acquire(3 * t * d_pad + 4 * t).as_mut_ptr();
         let mut out_ref = vec![0.0; b * t * c];
@@ -524,4 +524,149 @@ fn checkasm_image_simd_crop_postprocess_and_pool() {
     let mut per_thread = vec![0usize; pool.num_threads()];
     pool.par_for_with(&mut per_thread, 29, |slot, i| { *slot += i + 1; });
     assert_eq!(per_thread.into_iter().sum::<usize>(), 29 * 30 / 2);
+
+    // Partial wakeup (`tasks = 2` on 4-thread pool), `IN_POOL` nested re-entrancy, and worker panic reuse.
+    let part = std::sync::atomic::AtomicUsize::new(0);
+    pool.par_for(2, |tid, i| { assert!(tid < 2); part.fetch_add(i + 1, std::sync::atomic::Ordering::Relaxed); });
+    assert_eq!(part.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let nested = std::sync::atomic::AtomicUsize::new(0);
+    pool.par_for(8, |_tid, i| {
+        pool.par_for(4, |ntid, j| { assert_eq!(ntid, 0); nested.fetch_add(i * 4 + j + 1, std::sync::atomic::Ordering::Relaxed); });
+        #[cfg(not(target_arch = "wasm32"))]
+        pool.try_par_for(3, |ntid, _| { assert_eq!(ntid, 0); nested.fetch_add(1, std::sync::atomic::Ordering::Relaxed); });
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(nested.load(std::sync::atomic::Ordering::Relaxed), 32 * 33 / 2 + 24);
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(nested.load(std::sync::atomic::Ordering::Relaxed), 32 * 33 / 2);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.par_for(16, |_tid, i| { if i == 5 { panic!("pool_worker_boom"); } });
+    }));
+    assert!(panicked.is_err());
+    let after = std::sync::atomic::AtomicUsize::new(0);
+    pool.par_for(19, |_tid, i| { after.fetch_add(i + 1, std::sync::atomic::Ordering::Relaxed); });
+    assert_eq!(after.load(std::sync::atomic::Ordering::Relaxed), 19 * 20 / 2);
+}
+
+#[test]
+fn checkasm_onnx_parser_and_matcher_guards() {
+    use super::blocks::Cursor;
+    use super::det::match_resize_nearest;
+    use super::onnx::parse_onnx;
+    use super::rec::{match_avgpool_3x2, match_layernorm, match_shape};
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop { let b = (v & 0x7f) as u8; v >>= 7; out.push(if v != 0 { b | 0x80 } else { b }); if v == 0 { break; } }
+    }
+    fn tag(out: &mut Vec<u8>, f: u32, w: u8) { varint(out, ((f as u64) << 3) | w as u64); }
+    fn bytes(out: &mut Vec<u8>, f: u32, b: &[u8]) { tag(out, f, 2); varint(out, b.len() as u64); out.extend_from_slice(b); }
+    fn str_f(out: &mut Vec<u8>, f: u32, s: &str) { bytes(out, f, s.as_bytes()); }
+    fn int_f(out: &mut Vec<u8>, f: u32, v: i64) { tag(out, f, 0); varint(out, v as u64); }
+    fn vi(name: &str, elem_type: Option<i64>) -> Vec<u8> {
+        let mut v = Vec::new(); str_f(&mut v, 1, name);
+        if let Some(et) = elem_type {
+            let (mut tt, mut tp) = (Vec::new(), Vec::new());
+            int_f(&mut tt, 1, et); bytes(&mut tp, 1, &tt); bytes(&mut v, 2, &tp);
+        }
+        v
+    }
+    fn attr_i(name: &str, v: i64) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); int_f(&mut a, 3, v); int_f(&mut a, 20, 2); a }
+    fn attr_s(name: &str, v: &str) -> Vec<u8> { let mut a = Vec::new(); str_f(&mut a, 1, name); str_f(&mut a, 4, v); int_f(&mut a, 20, 3); a }
+    fn attr_ints(name: &str, vs: &[i64]) -> Vec<u8> {
+        let mut a = Vec::new(); str_f(&mut a, 1, name); for &v in vs { int_f(&mut a, 8, v); } int_f(&mut a, 20, 7); a
+    }
+    fn node(op: &str, ins: &[&str], out_name: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut n = Vec::new();
+        for &i in ins { str_f(&mut n, 1, i); }
+        str_f(&mut n, 2, out_name); str_f(&mut n, 4, op);
+        for a in attrs { bytes(&mut n, 5, a); }
+        n
+    }
+    fn f32_tensor(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims { int_f(&mut t, 1, d); }
+        int_f(&mut t, 2, 1); str_f(&mut t, 8, name);
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes(&mut t, 9, &raw); t
+    }
+    fn model(opset: i64, in_et: Option<i64>, out_et: Option<i64>, nodes: &[Vec<u8>], inits: &[Vec<u8>], out_name: &str) -> Vec<u8> {
+        let mut g = Vec::new();
+        for n in nodes { bytes(&mut g, 1, n); }
+        for t in inits { bytes(&mut g, 5, t); }
+        bytes(&mut g, 11, &vi("x", in_et)); bytes(&mut g, 12, &vi(out_name, out_et));
+        let (mut op, mut m) = (Vec::new(), Vec::new());
+        int_f(&mut op, 2, opset); bytes(&mut m, 7, &g); bytes(&mut m, 8, &op); m
+    }
+
+    // 1. Opset range 11..=19
+    let id_node = node("Relu", &["x"], "y", &[]);
+    assert!(parse_onnx(&model(10, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
+    assert!(parse_onnx(&model(19, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_some());
+    assert!(parse_onnx(&model(20, Some(1), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
+
+    // 2. Non-FLOAT ValueInfoProto rejected on input or output
+    assert!(parse_onnx(&model(14, Some(10), Some(1), std::slice::from_ref(&id_node), &[], "y")).is_none());
+    assert!(parse_onnx(&model(14, Some(1), Some(7), std::slice::from_ref(&id_node), &[], "y")).is_none());
+
+    // 3. Unknown / unsupported AttrType rejected instead of silently dropped
+    let mut floats_attr = Vec::new(); str_f(&mut floats_attr, 1, "bad"); bytes(&mut floats_attr, 7, &1.0f32.to_le_bytes()); int_f(&mut floats_attr, 20, 6);
+    let mut unk_attr = Vec::new(); str_f(&mut unk_attr, 1, "unk"); int_f(&mut unk_attr, 20, 99);
+    assert!(parse_onnx(&model(14, Some(1), Some(1), &[node("Relu", &["x"], "y", &[floats_attr])], &[], "y")).is_none());
+    assert!(parse_onnx(&model(14, Some(1), Some(1), &[node("Relu", &["x"], "y", &[unk_attr])], &[], "y")).is_none());
+
+    // 4. O(N) Identity chain alias resolution
+    let mut id_nodes = Vec::with_capacity(1000);
+    let names: Vec<String> = (0..=1000).map(|i| if i == 0 { "x".to_string() } else { format!("id_{i}") }).collect();
+    for i in 0..1000 { id_nodes.push(node("Identity", &[&names[i]], &names[i + 1], &[])); }
+    let b_id = model(14, Some(1), Some(1), &id_nodes, &[], &names[1000]);
+    let g_id = parse_onnx(&b_id).unwrap();
+    assert_eq!(g_id.input, "x"); assert_eq!(g_id.output, "x"); assert!(g_id.nodes.is_empty());
+
+    // 5. Resize.axes rejected
+    let scales = f32_tensor("sc", &[4], &[1.0, 1.0, 2.0, 2.0]);
+    let base_rz = [attr_s("mode", "nearest"), attr_s("coordinate_transformation_mode", "asymmetric"), attr_s("nearest_mode", "floor")];
+    let b_rz_ok = model(14, Some(1), Some(1), &[node("Resize", &["x", "", "sc"], "y", &base_rz)], std::slice::from_ref(&scales), "y");
+    assert_eq!(match_resize_nearest(&Cursor::new(&parse_onnx(&b_rz_ok).unwrap()), "x", 2.0), Some("y"));
+    let mut rz_axes = base_rz.to_vec(); rz_axes.push(attr_ints("axes", &[2, 3]));
+    let b_rz_bad = model(18, Some(1), Some(1), &[node("Resize", &["x", "", "sc"], "y", &rz_axes)], &[scales], "y");
+    assert!(match_resize_nearest(&Cursor::new(&parse_onnx(&b_rz_bad).unwrap()), "x", 2.0).is_none());
+
+    // 6. AveragePool.dilations rejected when != [1, 1]
+    let base_ap = [attr_ints("kernel_shape", &[3, 2]), attr_ints("strides", &[3, 2])];
+    let b_ap_ok = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &base_ap)], &[], "y");
+    assert_eq!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_ok).unwrap()), "x"), Some("y"));
+    let mut ap_d1 = base_ap.to_vec(); ap_d1.push(attr_ints("dilations", &[1, 1]));
+    let b_ap_d1 = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &ap_d1)], &[], "y");
+    assert_eq!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_d1).unwrap()), "x"), Some("y"));
+    let mut ap_d2 = base_ap.to_vec(); ap_d2.push(attr_ints("dilations", &[2, 1]));
+    let b_ap_d2 = model(11, Some(1), Some(1), &[node("AveragePool", &["x"], "y", &ap_d2)], &[], "y");
+    assert!(match_avgpool_3x2(&Cursor::new(&parse_onnx(&b_ap_d2).unwrap()), "x").is_none());
+
+    // 7. Shape.start / Shape.end rejected
+    let b_sh_ok = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[])], &[], "y");
+    assert_eq!(match_shape(&Cursor::new(&parse_onnx(&b_sh_ok).unwrap()), "x"), Some("y"));
+    let b_sh_s = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[attr_i("start", 1)])], &[], "y");
+    assert!(match_shape(&Cursor::new(&parse_onnx(&b_sh_s).unwrap()), "x").is_none());
+    let b_sh_e = model(15, Some(1), Some(1), &[node("Shape", &["x"], "y", &[attr_i("end", 3)])], &[], "y");
+    assert!(match_shape(&Cursor::new(&parse_onnx(&b_sh_e).unwrap()), "x").is_none());
+
+    // 8. LayerNorm Pow(NaN) rejected (NaN-safe exponent check)
+    let ln_nodes = [
+        node("ReduceMean", &["x"], "m1", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
+        node("Sub", &["x", "m1"], "sub", &[]),
+        node("Pow", &["sub", "exp"], "sq", &[]),
+        node("ReduceMean", &["sq"], "m2", &[attr_ints("axes", &[-1]), attr_i("keepdims", 1)]),
+        node("Add", &["m2", "eps"], "ae", &[]),
+        node("Sqrt", &["ae"], "sd", &[]),
+        node("Div", &["sub", "sd"], "dv", &[]),
+        node("Mul", &["dv", "gm"], "ml", &[]),
+        node("Add", &["ml", "bt"], "y", &[]),
+    ];
+    let mk_ln = |exp: f32| {
+        let inits = [f32_tensor("exp", &[], &[exp]), f32_tensor("eps", &[], &[1e-5]), f32_tensor("gm", &[4], &[1.0; 4]), f32_tensor("bt", &[4], &[0.0; 4])];
+        model(11, Some(1), Some(1), &ln_nodes, &inits, "y")
+    };
+    let (b_ln_ok, b_ln_nan) = (mk_ln(2.0), mk_ln(f32::NAN));
+    assert!(match_layernorm(&Cursor::new(&parse_onnx(&b_ln_ok).unwrap()), "x", 4).is_some());
+    assert!(match_layernorm(&Cursor::new(&parse_onnx(&b_ln_nan).unwrap()), "x", 4).is_none());
 }

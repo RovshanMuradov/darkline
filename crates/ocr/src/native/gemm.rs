@@ -461,7 +461,7 @@ mod avx2 {
                         "26:\nmov {a0}, [{ep} + 16]\ntest {a0}, {a0}\njz 27f\nmov {t1}, [{ep} + 24]", asm_strided!($shape, add, "{a0}", "{t1}"),
                         "27:", $flags_tail,
                         "38:\ndec {tiles}\njz 39f", asm_tile_advance!($shape),
-                        "39:",
+                        "39:\nvzeroupper\n",
                         lda = in(reg) lda_bytes, tiles = inout(reg) n_tiles => _, ep = in(reg) epi as *mut MicroEpi,
                         a_off = inout(reg) 0usize => _, a0 = out(reg) _, b = out(reg) _, k = out(reg) ret,
                         lda2 = out(reg) _, a3 = out(reg) _, t0 = out(reg) _, t1 = out(reg) _,

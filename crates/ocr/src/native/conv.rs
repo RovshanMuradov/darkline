@@ -112,6 +112,7 @@ unsafe fn conv_dense_borders(
     win: RowWindow<'_>, ic: usize, w: &PackedB, x_axis: ConvAxis, ox0: usize,
     borders: [(usize, usize); 2], out: OutRow, epi: Epilogue<'_>,
 ) {
+    debug_assert!(epi.residual.is_none(), "conv_dense_borders does not offset Epilogue::residual");
     let (k_total, mut stack, mut heap) = (win.rows.len() * x_axis.k * ic, [std::mem::MaybeUninit::<f32>::uninit(); 1024], Vec::new());
     let patch = if k_total <= stack.len() { stack.as_mut_ptr() as *mut f32 } else { heap.resize(k_total, 0.0); heap.as_mut_ptr() };
     for (bx0, bx1) in borders {
@@ -138,6 +139,7 @@ pub(super) unsafe fn conv_dense_row_ptrs_xrange(
     win: RowWindow<'_>, ic: usize, w: &PackedB, x_axis: ConvAxis,
     ox_range: Range<usize>, out: OutRow, epi: Epilogue<'_>,
 ) {
+    debug_assert!(epi.residual.is_none(), "conv_dense_row_ptrs_xrange does not offset Epilogue::residual");
     let (ox0, ox1) = (ox_range.start, ox_range.end);
     if ox0 >= ox1 { return; }
     let (ox_start, ox_end) = interior_x_bounds(ox0..ox1, win.in_w, x_axis);
@@ -843,7 +845,7 @@ mod avx2 {
         let mut ch = 0usize;
         while ch + 8 <= c {
             let (mut s, mut p) = (_mm256_setzero_ps(), unsafe { pixels.add(ch) });
-            for _ in 0..n_px { s = _mm256_add_ps(s, unsafe { _mm256_loadu_ps(p) }); p = unsafe { p.add(c) }; }
+            for _ in 0..n_px { s = _mm256_add_ps(s, unsafe { _mm256_loadu_ps(p) }); p = p.wrapping_add(c); }
             unsafe { _mm256_storeu_ps(acc.add(ch), _mm256_add_ps(_mm256_loadu_ps(acc.add(ch)), s)) };
             ch += 8;
         }
@@ -901,7 +903,7 @@ mod avx2 {
                     if sw == 1 { accum_dw3x3_quad!(1, c, p, w, a); } else { accum_dw3x3_quad!(2, c, p, w, a); }
                 }
                 for (j, &v) in a.iter().enumerate() { unsafe { _mm256_storeu_ps(dst.add(j * c), v) }; }
-                dst = unsafe { dst.add(out_step) };
+                dst = dst.wrapping_add(out_step);
             }
         }
     }
@@ -923,7 +925,7 @@ mod avx2 {
                         let mut a = [bvec; 4];
                         accum_dw3x3_quad!(SW, c, p0, w[0], a); accum_dw3x3_quad!(SW, c, p1, w[1], a); accum_dw3x3_quad!(SW, c, p2, w[2], a);
                         for (q, &v) in a.iter().enumerate() { unsafe { _mm256_storeu_ps(dst.add(q * c), v) }; }
-                        unsafe { p0 = p0.add(in_step); p1 = p1.add(in_step); p2 = p2.add(in_step); dst = dst.add(out_step); }
+                        p0 = p0.wrapping_add(in_step); p1 = p1.wrapping_add(in_step); p2 = p2.wrapping_add(in_step); dst = dst.wrapping_add(out_step);
                     }
                 }
             } else {

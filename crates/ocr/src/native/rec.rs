@@ -129,7 +129,7 @@ impl Linear {
     }
 }
 
-struct LayerNorm { gamma: AlignedBuf, beta: AlignedBuf, eps: f32 }
+pub(super) struct LayerNorm { gamma: AlignedBuf, beta: AlignedBuf, eps: f32 }
 impl LayerNorm {
     fn run(&self, inp: &[f32], rows: usize, d: usize, out: &mut [f32]) {
         layernorm_rows(inp, rows, d, self.gamma.as_slice(), self.beta.as_slice(), self.eps, out);
@@ -176,14 +176,30 @@ fn match_reduce_mean_last<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
 }
 
 #[inline(never)]
-fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm, &'a str)> {
+pub(super) fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm, &'a str)> {
     let sub = c.binary("Sub", inp, match_reduce_mean_last(c, inp)?)?;
     let (pow, exp) = c.binary_scalar("Pow", sub, 3)?;
-    if (exp - 2.0).abs() > 1e-5 { return None; }
+    if !exp.is_finite() || (exp - 2.0).abs() > 1e-5 { return None; }
     let (add_eps, eps) = c.binary_scalar("Add", match_reduce_mean_last(c, pow)?, 3)?;
     let (mul, gamma) = c.binary_init_f32("Mul", c.binary("Div", sub, c.unary("Sqrt", add_eps)?)?, Broadcast::LastAxis { rank: 3, len: d })?;
     let (out, beta) = c.binary_init_f32("Add", mul, Broadcast::LastAxis { rank: 3, len: d })?;
     Some((LayerNorm { gamma: AlignedBuf::from_slice(gamma), beta: AlignedBuf::from_slice(beta), eps }, out))
+}
+
+#[inline(never)]
+pub(super) fn match_shape<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
+    c.unary_node("Shape", inp).filter(|n| !n.has_attr("start") && !n.has_attr("end")).map(|n| n.output)
+}
+
+#[inline(never)]
+pub(super) fn match_avgpool_3x2<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
+    let ap = c.unary_node("AveragePool", inp)?;
+    if ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2])
+        || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] || ap.attr_i("ceil_mode").unwrap_or(0) != 0
+        || ap.attr_s("auto_pad").unwrap_or("NOTSET") != "NOTSET"
+        || (ap.has_attr("dilations") && ap.attr_ints("dilations") != Some(&[1, 1]))
+    { return None; }
+    Some(ap.output)
 }
 
 #[inline(never)]
@@ -211,7 +227,7 @@ fn match_svtr_block<'a>(c: &Cursor<'a>, x: &str, dim: usize) -> Option<(SvtrBloc
     let qkv_t = c.transpose(rsh_out_0, &[2, 0, 3, 1, 4])?;
     let q = match_sq_slice(c, qkv_t, 0)?;
     let (q_mul, scale) = c.binary_scalar("Mul", q, 4)?;
-    let q_shape_node = c.unary("Shape", q)?;
+    let q_shape_node = match_shape(c, q)?;
     let (q_rsh, q_shape) = match_reshape(c, q_mul)?;
     if q_shape != q_shape_node { return None; }
     let (k, v) = (match_sq_slice(c, qkv_t, 1)?, match_sq_slice(c, qkv_t, 2)?);
@@ -237,12 +253,7 @@ fn match_backbone<'a>(c: &Cursor<'a>, mut cur: &'a str, mut cur_c: usize) -> Opt
         (cur, cur_c) = (out, out_c);
     }
     if blocks.iter().filter(|b| b.sh == 2).count() != 2 { return None; }
-    let ap = c.unary_node("AveragePool", cur)?;
-    if ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2])
-        || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] || ap.attr_i("ceil_mode").unwrap_or(0) != 0
-        || ap.attr_s("auto_pad").unwrap_or("NOTSET") != "NOTSET"
-    { return None; }
-    Some((blocks, ap.output, cur_c))
+    Some((blocks, match_avgpool_3x2(c, cur)?, cur_c))
 }
 
 #[inline(never)]
@@ -262,7 +273,7 @@ fn match_small_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<
     let (dw_silu, local_dw) = (match_silu(c, dw_raw.out_name)?, dw_raw.into_dw());
     let local_add = c.comm("Add", pin_silu, dw_silu)?;
 
-    let (seq_len, sl2) = (match_sq_slice(c, c.unary("Shape", local_add)?, 3)?, match_slice(c, c.unary("Shape", local_add)?, 0, 2)?);
+    let (seq_len, sl2) = (match_sq_slice(c, match_shape(c, local_add)?, 3)?, match_slice(c, match_shape(c, local_add)?, 0, 2)?);
     let cat_s = c.next_op("Concat")?;
     if cat_s.inputs.len() != 2 || cat_s.inputs[0] != sl2 || cat_s.attr_i("axis")? != 0 || c.init_i64_1d(cat_s.inputs[1])? != [-1] { return None; }
     let (rsh_in, rsh_in_shape) = match_reshape(c, local_add)?;

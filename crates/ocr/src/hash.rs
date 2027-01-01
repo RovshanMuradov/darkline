@@ -23,7 +23,7 @@ pub(crate) fn result_fingerprint(engine_name: &str, engine_version: &str, option
 
 pub(crate) fn cache_key_from_fingerprint(image_hash: &str, fingerprint: &str) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"reader-ocr/key/v1");
+    h.update(b"reader-ocr/key/v2");
     h.update(image_hash.as_bytes());
     h.update(&[0]);
     h.update(fingerprint.as_bytes());
@@ -31,9 +31,10 @@ pub(crate) fn cache_key_from_fingerprint(image_hash: &str, fingerprint: &str) ->
 }
 
 /// Cache key for a result: the image hash plus everything that changes the
-/// output (options and engine/model). Use it to cache [`crate::TextLayer`]s
-/// per page or per embedded image. The transform is not part of the key:
-/// apply it with [`crate::TextLayer::with_transform`] after a cache hit.
-pub fn cache_key(image_hash: &str, options: &OcrOptions, engine: &str) -> String {
-    cache_key_from_fingerprint(image_hash, &result_fingerprint(engine, "", options))
+/// output (options, engine/model and engine version). Use it to cache
+/// [`crate::TextLayer`]s per page or per embedded image. The transform is not
+/// part of the key: apply it with [`crate::TextLayer::with_transform`] after a
+/// cache hit.
+pub fn cache_key(image_hash: &str, options: &OcrOptions, engine: &str, engine_version: &str) -> String {
+    cache_key_from_fingerprint(image_hash, &result_fingerprint(engine, engine_version, options))
 }

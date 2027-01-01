@@ -90,11 +90,17 @@ pub(crate) fn abs_gt_mask_f32_scalar(src: &[f32], thr: f32, out: &mut [u8]) { gt
 /// Find the first index `i >= start` with `mask[i] != 0` (or `mask.len()`).
 #[inline(never)]
 pub(crate) fn find_next_nonzero_u8(mask: &[u8], start: usize) -> usize {
+    if start >= mask.len() {
+        return mask.len();
+    }
     dispatch_avx2!(avx2::find_next_nonzero_u8(mask, start), find_next_nonzero_u8_scalar(mask, start))
 }
 
 #[inline(never)]
 pub(crate) fn find_next_nonzero_u8_scalar(mask: &[u8], mut i: usize) -> usize {
+    if i >= mask.len() {
+        return mask.len();
+    }
     while i < mask.len() && mask[i] == 0 { i += 1; }
     i
 }
@@ -127,27 +133,64 @@ fn marks_diff_range_scalar(x_off: usize, half_row: &[u8], bg_y0: &[f32], bg_y1: 
 /// Validated bilinear grayscale row sampler hiding AVX2 signed-`i32` offset and interior bounds.
 pub(crate) struct GrayRowSampler<'a> {
     gray: &'a GrayImage,
+    /// `4 * cols` floats packed as `[top_x, top_y, dx, dy]`, proven in-bounds when `interior` is true.
+    rays: &'a [f32],
+    cols: usize,
     interior: bool,
 }
 
 impl<'a> GrayRowSampler<'a> {
-    pub fn new(gray: &'a GrayImage, quad: &Quad) -> Self {
-        let (max_ix, max_iy) = (gray.width as f32 - 1.501, gray.height as f32 - 1.501);
-        // AVX2 uses signed 32-bit offsets; keep f32 interpolation inside the spare edge pixel.
-        let interior = gray.data.len() <= i32::MAX as usize
-            && (2..=1 << 20).contains(&gray.width) && (2..=1 << 20).contains(&gray.height)
-            && quad.0.iter().all(|p| p.x >= 0.501 && p.x <= max_ix && p.y >= 0.501 && p.y <= max_iy);
-        Self { gray, interior }
+    pub fn new(gray: &'a GrayImage, quad: &Quad, cols: usize, scratch: &'a mut Vec<f32>) -> Self {
+        scratch.resize(4 * cols, 0.0);
+        let (top_x, rest) = scratch.split_at_mut(cols);
+        let (top_y, rest) = rest.split_at_mut(cols);
+        let (dx, dy) = rest.split_at_mut(cols);
+        // AVX2 uses signed 32-bit offsets; require exact f32 coordinates and keep both ray endpoints
+        // strictly inside `[0.501, w - 1.5] x [0.501, h - 1.5]` so `(x0 + 1, y0 + 1)` stay in-bounds.
+        let mut interior = gray.valid_dimensions()
+            && gray.data.len() <= i32::MAX as usize
+            && (2..=1 << 20).contains(&gray.width)
+            && (2..=1 << 20).contains(&gray.height);
+        let (max_fx, max_fy) = (gray.width.saturating_sub(2) as f32, gray.height.saturating_sub(2) as f32);
+        let cols_f = cols as f32;
+        for x in 0..cols {
+            let s = (x as f32 + 0.5) / cols_f;
+            let (top, bot) = (quad.0[0].lerp(quad.0[1], s), quad.0[3].lerp(quad.0[2], s));
+            let (tx, ty, ddx, ddy) = (top.x, top.y, bot.x - top.x, bot.y - top.y);
+            (top_x[x], top_y[x], dx[x], dy[x]) = (tx, ty, ddx, ddy);
+            if interior {
+                let (ex, ey) = (tx + ddx, ty + ddy);
+                let ok = |v: f32, max_f: f32| v >= 0.501 && (v - 0.5) <= max_f;
+                interior = ok(tx, max_fx) && ok(ex, max_fx) && ok(ty, max_fy) && ok(ey, max_fy);
+            }
+        }
+        Self { gray, rays: &scratch[..4 * cols], cols, interior }
     }
 
     #[inline]
-    pub fn sample_row(&self, rays: [&[f32]; 4], t: f32, out: &mut [u8]) {
-        if self.interior {
-            // SAFETY: `GrayRowSampler::new` proved `gray` dimensions and all 4 corners lie strictly
-            // inside `[0.501, w-1.501] x [0.501, h-1.501]`, so convex combinations stay in-bounds.
+    fn ray_slices(&self) -> [&[f32]; 4] {
+        let (top_x, rest) = self.rays.split_at(self.cols);
+        let (top_y, rest) = rest.split_at(self.cols);
+        let (dx, dy) = rest.split_at(self.cols);
+        [top_x, top_y, dx, dy]
+    }
+
+    #[inline]
+    pub fn sample_row(&self, t: f32, out: &mut [u8]) {
+        if !self.gray.valid_dimensions() {
+            out.fill(0);
+            return;
+        }
+        let rays = self.ray_slices();
+        if self.interior && out.len() == self.cols && t.is_finite() && (0.0..=1.0).contains(&t) {
+            // SAFETY: `GrayRowSampler::new` proved `gray.valid_dimensions()`, `gray.data.len() <= i32::MAX`,
+            // `2 <= w, h <= 2^20`, and every ray's `t=0` and `t=1` endpoints keep `fx = px - 0.5` in
+            // `(0, w - 2]` and `fy = py - 0.5` in `(0, h - 2]`, so convex combinations stay in-bounds.
             unsafe { sample_gray_row_interior(&self.gray.data, self.gray.width as usize, rays, t, out) };
         } else {
-            sample_gray_row_clamped(self.gray, rays, t, out);
+            let n = out.len().min(self.cols);
+            sample_gray_row_clamped(self.gray, rays, t, &mut out[..n]);
+            out[n..].fill(0);
         }
     }
 }
@@ -184,22 +227,38 @@ pub(crate) fn sample_gray_row_interior_scalar(gray: &[u8], w: usize, rays: [&[f3
 #[cfg(feature = "paddle")]
 #[inline(never)]
 pub(crate) fn accumulate_rgba_rows_if_opaque(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
-    let need = pixels.checked_mul(4).expect("rgba row size overflow");
-    assert!(rows.len() <= 8 && out.len() >= pixels && rows.iter().all(|r| r.len() >= need));
-    if !rows.is_empty() && pixels >= 8 {
-        dispatch_avx2!(avx2::accumulate_rgba_rows_if_opaque(rows, pixels, out), accumulate_rgba_rows_if_opaque_scalar(rows, pixels, out))
-    } else { accumulate_rgba_rows_if_opaque_scalar(rows, pixels, out) }
+    accumulate_rgba_rows_impl::<false>(rows, pixels, out)
+}
+
+/// Vertically sum `1..=8` RGBA8 slices, adding into existing `out` accumulators (for `dy > 8` chunks).
+#[cfg(feature = "paddle")]
+#[inline(never)]
+pub(crate) fn accumulate_rgba_rows_add_if_opaque(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
+    accumulate_rgba_rows_impl::<true>(rows, pixels, out)
 }
 
 #[cfg(feature = "paddle")]
+#[inline]
+fn accumulate_rgba_rows_impl<const ADD: bool>(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
+    let need = pixels.checked_mul(4).expect("rgba row size overflow");
+    assert!(rows.len() <= 8 && out.len() >= pixels && rows.iter().all(|r| r.len() >= need));
+    if !rows.is_empty() && pixels >= 8 {
+        dispatch_avx2!(
+            avx2::accumulate_rgba_rows_if_opaque::<ADD>(rows, pixels, out),
+            accumulate_rgba_rows_tail::<ADD>(rows, 0, pixels, out)
+        )
+    } else { accumulate_rgba_rows_tail::<ADD>(rows, 0, pixels, out) }
+}
+
+#[cfg(all(test, feature = "paddle"))]
 pub(crate) fn accumulate_rgba_rows_if_opaque_scalar(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
-    accumulate_rgba_rows_tail(rows, 0, pixels, out)
+    accumulate_rgba_rows_tail::<false>(rows, 0, pixels, out)
 }
 
 #[cfg(feature = "paddle")]
 #[inline(never)]
-fn accumulate_rgba_rows_tail(rows: &[&[u8]], x0: usize, pixels: usize, out: &mut [[u32; 4]]) -> bool {
-    out[x0..pixels].fill([0; 4]);
+fn accumulate_rgba_rows_tail<const ADD: bool>(rows: &[&[u8]], x0: usize, pixels: usize, out: &mut [[u32; 4]]) -> bool {
+    if !ADD { out[x0..pixels].fill([0; 4]); }
     let mut alpha_and = 0xFFu8;
     for row in rows {
         for (xi, slot) in out[x0..pixels].iter_mut().enumerate() {
@@ -222,10 +281,16 @@ pub(crate) struct BilerpAxis {
 
 #[cfg(feature = "paddle")]
 impl BilerpAxis {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(src_w: u32, dst_w: usize, sx: f32) -> Self {
+        Self::new_range(src_w, 0..dst_w, sx)
+    }
+
+    pub fn new_range(src_w: u32, x_range: Range<usize>, sx: f32) -> Self {
         assert!(src_w >= 1);
-        let (mut x0, mut x1, mut tx) = (Vec::with_capacity(dst_w), Vec::with_capacity(dst_w), Vec::with_capacity(dst_w));
-        for ox in 0..dst_w {
+        let len = x_range.len();
+        let (mut x0, mut x1, mut tx) = (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len));
+        for ox in x_range {
             let f = ((ox as f32 + 0.5) * sx - 0.5).clamp(0.0, (src_w - 1) as f32);
             let a = (f as u32).min(src_w - 1);
             x0.push(a);
@@ -430,7 +495,8 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn find_next_nonzero_u8(mask: &[u8], mut i: usize) -> usize {
         let (n, ptr, zero) = (mask.len(), mask.as_ptr(), _mm256_setzero_si256());
-        while i + 32 <= n {
+        if i >= n { return n; }
+        while n - i >= 32 {
             let nz = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) }, zero)) as u32);
             if nz != 0 { return i + nz.trailing_zeros() as usize; }
             i += 32;
@@ -489,7 +555,7 @@ mod avx2 {
 
     #[cfg(feature = "paddle")]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn accumulate_rgba_rows_if_opaque(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
+    pub(super) unsafe fn accumulate_rgba_rows_if_opaque<const ADD: bool>(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
         let (zero, dp, alpha_mask) = (_mm256_setzero_si256(), out.as_mut_ptr() as *mut i32, _mm256_set1_epi32(0xFF00_0000u32 as i32));
         let (mut alpha_and, mut x) = (alpha_mask, 0usize);
         while x + 8 <= pixels {
@@ -504,14 +570,21 @@ mod avx2 {
             unsafe {
                 let d = dp.add(x * 4);
                 for (k, &v) in p.iter().enumerate() {
-                    _mm_storeu_si128(d.add(k * 4) as *mut __m128i, _mm256_castsi256_si128(v));
-                    _mm_storeu_si128(d.add((k + 4) * 4) as *mut __m128i, _mm256_extracti128_si256(v, 1));
+                    let (lo, hi) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+                    let (d0, d1) = (d.add(k * 4) as *mut __m128i, d.add((k + 4) * 4) as *mut __m128i);
+                    if ADD {
+                        _mm_storeu_si128(d0, _mm_add_epi32(_mm_loadu_si128(d0), lo));
+                        _mm_storeu_si128(d1, _mm_add_epi32(_mm_loadu_si128(d1), hi));
+                    } else {
+                        _mm_storeu_si128(d0, lo);
+                        _mm_storeu_si128(d1, hi);
+                    }
                 }
             }
             x += 8;
         }
         _mm256_movemask_epi8(_mm256_cmpeq_epi8(alpha_and, alpha_mask)) == -1
-            && (x == pixels || super::accumulate_rgba_rows_tail(rows, x, pixels, out))
+            && (x == pixels || super::accumulate_rgba_rows_tail::<ADD>(rows, x, pixels, out))
     }
 
     #[cfg(feature = "paddle")]
@@ -604,5 +677,56 @@ mod avx2 {
             }
             if u < wi { crop_line_scalar_row(img, strip, wi, k, v, u..wi, row); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Point;
+
+    #[test]
+    fn gray_row_sampler_and_find_nonzero_are_safe_on_adversarial_inputs() {
+        // Overflow-prone start index must never wrap in AVX2 loop.
+        assert_eq!(find_next_nonzero_u8(&[0; 64], usize::MAX - 16), 64);
+        assert_eq!(find_next_nonzero_u8(&[1; 64], usize::MAX), 64);
+        assert_eq!(find_next_nonzero_u8(&[0; 64], 64), 64);
+
+        let quad = Quad([Point::new(2.0, 2.0), Point::new(18.0, 2.0), Point::new(18.0, 14.0), Point::new(2.0, 14.0)]);
+        let mut scratch = Vec::new();
+
+        // Truncated and empty GrayImages must never read OOB or panic.
+        for bad in [
+            GrayImage { width: 64, height: 64, data: vec![7; 32] },
+            GrayImage { width: 0, height: 10, data: Vec::new() },
+        ] {
+            let sampler = GrayRowSampler::new(&bad, &quad, 24, &mut scratch);
+            let mut out = vec![99u8; 24];
+            sampler.sample_row(0.5, &mut out);
+            assert!(out.iter().all(|&v| v == 0));
+        }
+
+        // Valid interior quad: out-of-range / NaN `t` and mismatched `out.len()` stay memory-safe,
+        // and in-range `t` matches `GrayImage::sample` bit-for-bit.
+        let data: Vec<u8> = (0..32 * 24).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+        let gray = GrayImage { width: 32, height: 24, data };
+        let sampler = GrayRowSampler::new(&gray, &quad, 25, &mut scratch);
+        let mut out = vec![0u8; 25];
+        for t in [-5.0, -0.001, 0.0, 0.37, 1.0, 2.5, f32::NAN, f32::INFINITY] {
+            sampler.sample_row(t, &mut out);
+            if t.is_finite() {
+                for (x, &got) in out.iter().enumerate() {
+                    let s = (x as f32 + 0.5) / 25.0;
+                    let (top, bot) = (quad.0[0].lerp(quad.0[1], s), quad.0[3].lerp(quad.0[2], s));
+                    let expected = gray.sample(top.x + (bot.x - top.x) * t, top.y + (bot.y - top.y) * t).round().clamp(0.0, 255.0) as u8;
+                    assert_eq!(got, expected, "mismatch at t={t}, x={x}");
+                }
+            }
+        }
+        let mut short = vec![0u8; 7];
+        sampler.sample_row(0.5, &mut short);
+        let mut long = vec![42u8; 40];
+        sampler.sample_row(0.5, &mut long);
+        assert!(long[25..].iter().all(|&v| v == 0));
     }
 }

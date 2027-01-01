@@ -1,12 +1,13 @@
 //! PP-OCR (PaddleOCR) text detection and recognition. Known v6 graphs run natively;
-//! [rten](https://github.com/robertknight/rten) handles other graphs and explicit RunOptions.
+//! [rten](https://github.com/robertknight/rten) handles other graphs.
 //!
 //! Models are the official ONNX exports from Hugging Face
 //! (`PaddlePaddle/<model>_onnx`, Apache-2.0). A model directory holds
 //! `inference.onnx` and `inference.yml` (thresholds and the character list).
 
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -94,17 +95,7 @@ fn yaml_char_dict(yml: &str) -> Vec<String> {
 
 // ---------- models ----------
 
-type LoadModel = Box<dyn FnOnce() -> Result<Model, OcrError> + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>;
-type StandaloneModel = LazyLock<Result<Model, OcrError>, LoadModel>;
-
-/// Backend for standalone `Detector` / `Recognizer` (retains a lazy `rten` loader for explicit `RunOptions`).
-enum StandaloneBackend<N> {
-    Native(Box<N>, Box<StandaloneModel>),
-    Rten(Box<Model>),
-}
-
-/// Backend owned by `PaddleEngine` (raw ONNX bytes are never retained once native loading succeeds).
-enum EngineBackend<N> {
+enum Backend<N> {
     Native(Box<N>),
     Rten(Box<Model>),
 }
@@ -114,49 +105,11 @@ fn trace_loaded(name: &str, kind: &str) {
     if std::env::var_os("READER_OCR_TRACE").is_some() { eprintln!("paddle: {name} loaded in {kind}"); }
 }
 
-#[inline(never)]
-fn lazy_rten_model(name: &str, onnx: Vec<u8>) -> Box<StandaloneModel> {
-    trace_loaded(name, "native");
-    // Only rten interprets explicit RunOptions (e.g. its private pool); PaddleEngine owns its pools.
-    let load: LoadModel = Box::new(move || Model::load(onnx).map_err(model_err));
-    Box::new(LazyLock::new(load))
-}
-
-#[inline(never)]
-fn load_rten_model(name: &str, onnx: Vec<u8>) -> Result<Box<Model>, OcrError> {
-    trace_loaded(name, "rten");
-    Ok(Box::new(Model::load(onnx).map_err(model_err)?))
-}
-
-impl<N> StandaloneBackend<N> {
-    fn load(name: &str, onnx: Vec<u8>, native: Option<N>) -> Result<Self, OcrError> {
-        match native {
-            Some(m) => Ok(Self::Native(Box::new(m), lazy_rten_model(name, onnx))),
-            None => Ok(Self::Rten(load_rten_model(name, onnx)?)),
-        }
-    }
-
-    fn into_engine(self) -> EngineBackend<N> {
-        match self {
-            Self::Native(m, _lazy) => EngineBackend::Native(m),
-            Self::Rten(m) => EngineBackend::Rten(m),
-        }
-    }
-
-    #[cold] #[inline(never)]
-    fn rten(&self) -> Result<&Model, OcrError> {
-        match self {
-            Self::Rten(m) => Ok(m),
-            Self::Native(_, lazy) => LazyLock::force(lazy).as_ref().map_err(Clone::clone),
-        }
-    }
-}
-
-impl<N> EngineBackend<N> {
+impl<N> Backend<N> {
     fn load(name: &str, onnx: Vec<u8>, native: Option<N>) -> Result<Self, OcrError> {
         match native {
             Some(m) => { trace_loaded(name, "native"); Ok(Self::Native(Box::new(m))) }
-            None => Ok(Self::Rten(load_rten_model(name, onnx)?)),
+            None => { trace_loaded(name, "rten"); Ok(Self::Rten(Box::new(Model::load(onnx).map_err(model_err)?))) }
         }
     }
 }
@@ -174,71 +127,25 @@ fn parse_det_meta(yml: &str) -> (String, DetParams) {
     (name, DetParams { thresh: f("thresh", 0.3), box_thresh: f("box_thresh", 0.6), unclip_ratio: f("unclip_ratio", 1.5) })
 }
 
-struct RecMeta {
-    name: String,
-    /// Index 0 is the CTC blank; then the dictionary; then a space.
-    chars: Vec<String>,
-    /// Languages this model is for (BCP-47 primary tags); empty = the default model.
-    languages: Vec<String>,
-    /// Model reads right-to-left scripts in visual order (Arabic).
-    rtl: bool,
-}
-
-#[derive(Clone, Copy)]
-struct RecMetaRef<'a> {
-    name: &'a str,
-    chars: &'a [String],
-    rtl: bool,
-}
-
-impl RecMeta {
-    fn as_ref(&self) -> RecMetaRef<'_> {
-        RecMetaRef { name: &self.name, chars: &self.chars, rtl: self.rtl }
-    }
-}
-
-fn parse_rec_meta(yml: &str, languages: &[&str]) -> Result<RecMeta, OcrError> {
-    let dict = yaml_char_dict(yml);
-    if dict.is_empty() {
-        return Err(OcrError::Model("inference.yml has no character_dict".into()));
-    }
-    let name = yaml_value(yml, "model_name").unwrap_or_else(|| "rec".into());
-    let mut chars = Vec::with_capacity(dict.len() + 2);
-    chars.push(String::new());
-    chars.extend(dict);
-    chars.push(" ".into());
-    let rtl = name.starts_with("arabic");
-    Ok(RecMeta { name, chars, languages: languages.iter().map(|s| s.to_string()).collect(), rtl })
-}
-
 /// A DB text detection model.
 pub struct Detector {
-    backend: StandaloneBackend<NativeDetModel>,
+    backend: Backend<NativeDetModel>,
     pub name: String,
     pub thresh: f32,
     pub box_thresh: f32,
     pub unclip_ratio: f32,
 }
 
-struct EngineDetector {
-    backend: EngineBackend<NativeDetModel>,
-    name: String,
-    params: DetParams,
-}
-
 /// A CTC text recognition model with its character list.
 pub struct Recognizer {
-    backend: StandaloneBackend<NativeRecModel>,
+    backend: Backend<NativeRecModel>,
     pub name: String,
+    /// Index 0 is the CTC blank; then the dictionary; then a space.
     chars: Vec<String>,
     /// Languages this model is for (BCP-47 primary tags); empty = the default model.
     pub languages: Vec<String>,
+    /// Model reads right-to-left scripts in visual order (Arabic).
     rtl: bool,
-}
-
-struct EngineRecognizer {
-    backend: EngineBackend<NativeRecModel>,
-    meta: RecMeta,
 }
 
 /// PP-LCNet page orientation classifier (0/90/180/270).
@@ -250,7 +157,7 @@ impl Detector {
     pub fn from_bytes(onnx: Vec<u8>, yml: &str) -> Result<Self, OcrError> {
         let (name, params) = parse_det_meta(yml);
         let native = crate::native::try_load_det(&onnx);
-        let backend = StandaloneBackend::load(&name, onnx, native)?;
+        let backend = Backend::load(&name, onnx, native)?;
         Ok(Detector { backend, name, thresh: params.thresh, box_thresh: params.box_thresh, unclip_ratio: params.unclip_ratio })
     }
 
@@ -262,61 +169,26 @@ impl Detector {
     fn params(&self) -> DetParams {
         DetParams { thresh: self.thresh, box_thresh: self.box_thresh, unclip_ratio: self.unclip_ratio }
     }
-
-    fn into_engine(self) -> EngineDetector {
-        let params = self.params();
-        EngineDetector { backend: self.backend.into_engine(), name: self.name, params }
-    }
-}
-
-impl EngineDetector {
-    fn from_bytes(onnx: Vec<u8>, yml: &str) -> Result<Self, OcrError> {
-        let (name, params) = parse_det_meta(yml);
-        let native = crate::native::try_load_det(&onnx);
-        let backend = EngineBackend::load(&name, onnx, native)?;
-        Ok(Self { backend, name, params })
-    }
-
-    fn load(dir: &Path) -> Result<Self, OcrError> {
-        let (onnx, yml) = read_dir(dir)?;
-        Self::from_bytes(onnx, &yml)
-    }
 }
 
 impl Recognizer {
     pub fn from_bytes(onnx: Vec<u8>, yml: &str, languages: &[&str]) -> Result<Self, OcrError> {
-        let meta = parse_rec_meta(yml, languages)?;
-        let native = crate::native::try_load_rec(&onnx).filter(|m| m.num_classes() == meta.chars.len());
-        let backend = StandaloneBackend::load(&meta.name, onnx, native)?;
-        Ok(Recognizer { backend, name: meta.name, chars: meta.chars, languages: meta.languages, rtl: meta.rtl })
+        let dict = yaml_char_dict(yml);
+        if dict.is_empty() {
+            return Err(OcrError::Model("inference.yml has no character_dict".into()));
+        }
+        let name = yaml_value(yml, "model_name").unwrap_or_else(|| "rec".into());
+        let mut chars = Vec::with_capacity(dict.len() + 2);
+        chars.push(String::new());
+        chars.extend(dict);
+        chars.push(" ".into());
+        let rtl = name.starts_with("arabic");
+        let native = crate::native::try_load_rec(&onnx).filter(|m| m.num_classes() == chars.len());
+        let backend = Backend::load(&name, onnx, native)?;
+        Ok(Recognizer { backend, name, chars, languages: languages.iter().map(|s| s.to_string()).collect(), rtl })
     }
 
     pub fn load(dir: &Path, languages: &[&str]) -> Result<Self, OcrError> {
-        let (onnx, yml) = read_dir(dir)?;
-        Self::from_bytes(onnx, &yml, languages)
-    }
-
-    fn meta_ref(&self) -> RecMetaRef<'_> {
-        RecMetaRef { name: &self.name, chars: &self.chars, rtl: self.rtl }
-    }
-
-    fn into_engine(self) -> EngineRecognizer {
-        EngineRecognizer {
-            backend: self.backend.into_engine(),
-            meta: RecMeta { name: self.name, chars: self.chars, languages: self.languages, rtl: self.rtl },
-        }
-    }
-}
-
-impl EngineRecognizer {
-    fn from_bytes(onnx: Vec<u8>, yml: &str, languages: &[&str]) -> Result<Self, OcrError> {
-        let meta = parse_rec_meta(yml, languages)?;
-        let native = crate::native::try_load_rec(&onnx).filter(|m| m.num_classes() == meta.chars.len());
-        let backend = EngineBackend::load(&meta.name, onnx, native)?;
-        Ok(Self { backend, meta })
-    }
-
-    fn load(dir: &Path, languages: &[&str]) -> Result<Self, OcrError> {
         let (onnx, yml) = read_dir(dir)?;
         Self::from_bytes(onnx, &yml, languages)
     }
@@ -388,18 +260,45 @@ impl DetWorkspace {
     }
 }
 
+type DetWorkspaceSlot = Arc<(Mutex<Option<DetWorkspace>>, Condvar)>;
+
+struct DetWorkspaceGuard<'a> {
+    slot: &'a DetWorkspaceSlot,
+    ws: Option<DetWorkspace>,
+}
+
+impl Deref for DetWorkspaceGuard<'_> {
+    type Target = DetWorkspace;
+    fn deref(&self) -> &DetWorkspace { self.ws.as_ref().unwrap() }
+}
+
+impl DerefMut for DetWorkspaceGuard<'_> {
+    fn deref_mut(&mut self) -> &mut DetWorkspace { self.ws.as_mut().unwrap() }
+}
+
+impl Drop for DetWorkspaceGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut ws) = self.ws.take() {
+            ws.trim_outliers();
+            let mut guard = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ws);
+            self.slot.1.notify_all();
+        }
+    }
+}
+
 /// The PP-OCR engine: one detector, a default recogniser, optional
 /// script-specific recognisers and an optional page orientation classifier.
 pub struct PaddleEngine {
-    det: EngineDetector,
-    rec: EngineRecognizer,
-    fast: Option<(EngineDetector, EngineRecognizer)>,
-    extra: Vec<EngineRecognizer>,
+    det: Detector,
+    rec: Recognizer,
+    fast: Option<(Detector, Recognizer)>,
+    extra: Vec<Recognizer>,
     ori: Option<Orientation>,
     pub config: PaddleConfig,
     pool: OnceLock<Option<Arc<ThreadPool>>>,
     native_pool: OnceLock<Arc<EnginePool>>,
-    det_workspace: Mutex<DetWorkspace>,
+    det_workspace: DetWorkspaceSlot,
     rec_arenas: Mutex<Vec<RecArena>>,
 }
 
@@ -441,26 +340,23 @@ fn fast_rec_ok(langs: &[String]) -> bool {
 }
 
 impl PaddleEngine {
-    fn from_parts(det: EngineDetector, rec: EngineRecognizer) -> Self {
+    pub fn new(det: Detector, rec: Recognizer) -> Self {
         PaddleEngine {
             det, rec, fast: None, extra: Vec::new(), ori: None, config: PaddleConfig::default(),
             pool: OnceLock::new(), native_pool: OnceLock::new(),
-            det_workspace: Mutex::default(), rec_arenas: Mutex::default(),
+            det_workspace: Arc::new((Mutex::new(Some(DetWorkspace::default())), Condvar::new())),
+            rec_arenas: Mutex::default(),
         }
-    }
-
-    pub fn new(det: Detector, rec: Recognizer) -> Self {
-        Self::from_parts(det.into_engine(), rec.into_engine())
     }
 
     /// Load `<root>/<det>` and `<root>/<rec>`.
     pub fn load(root: &Path, det: &str, rec: &str) -> Result<Self, OcrError> {
-        Ok(Self::from_parts(EngineDetector::load(&root.join(det))?, EngineRecognizer::load(&root.join(rec), &[])?))
+        Ok(Self::new(Detector::load(&root.join(det))?, Recognizer::load(&root.join(rec), &[])?))
     }
 
     /// An engine from the models' bytes and YAML (the browser fetches them; no filesystem).
     pub fn from_model_bytes(det_onnx: Vec<u8>, det_yml: &str, rec_onnx: Vec<u8>, rec_yml: &str) -> Result<Self, OcrError> {
-        Ok(Self::from_parts(EngineDetector::from_bytes(det_onnx, det_yml)?, EngineRecognizer::from_bytes(rec_onnx, rec_yml, &[])?))
+        Ok(Self::new(Detector::from_bytes(det_onnx, det_yml)?, Recognizer::from_bytes(rec_onnx, rec_yml, &[])?))
     }
 
     /// The default model set from a models directory: the first available of
@@ -469,14 +365,14 @@ impl PaddleEngine {
         let find = |names: &[&str]| names.iter().map(|n| root.join(n)).find(|p| p.join("inference.onnx").exists());
         let det = find(DEFAULT_DET).ok_or_else(|| OcrError::NoEngine(format!("no detection model in {}", root.display())))?;
         let rec = find(DEFAULT_REC).ok_or_else(|| OcrError::NoEngine(format!("no recognition model in {}", root.display())))?;
-        let mut e = Self::from_parts(EngineDetector::load(&det)?, EngineRecognizer::load(&rec, &[])?);
+        let mut e = Self::new(Detector::load(&det)?, Recognizer::load(&rec, &[])?);
         for (name, langs) in EXTRA_RECS {
             if root.join(name).join("inference.onnx").exists() {
-                e.extra.push(EngineRecognizer::load(&root.join(name), langs)?);
+                e.extra.push(Recognizer::load(&root.join(name), langs)?);
             }
         }
         if root.join(FAST_DET).join("inference.onnx").exists() && root.join(FAST_REC).join("inference.onnx").exists() {
-            e.fast = Some((EngineDetector::load(&root.join(FAST_DET))?, EngineRecognizer::load(&root.join(FAST_REC), &[])?));
+            e.fast = Some((Detector::load(&root.join(FAST_DET))?, Recognizer::load(&root.join(FAST_REC), &[])?));
         }
         if root.join(ORIENTATION).join("inference.onnx").exists() {
             e.ori = Some(Orientation::load(&root.join(ORIENTATION))?);
@@ -503,12 +399,12 @@ impl PaddleEngine {
 
     /// Add a recogniser for specific languages, in place (`with_recognizer` for a builder).
     pub fn push_recognizer(&mut self, rec: Recognizer) {
-        self.extra.push(rec.into_engine());
+        self.extra.push(rec);
     }
 
     /// Use these models for `Quality::Fast`, in place.
     pub fn set_fast(&mut self, det: Detector, rec: Recognizer) {
-        self.fast = Some((det.into_engine(), rec.into_engine()));
+        self.fast = Some((det, rec));
     }
 
     /// Add the page orientation classifier, in place.
@@ -533,10 +429,57 @@ impl PaddleEngine {
         self.native_pool.get().map(Arc::as_ref)
     }
 
-    fn pick_rec<'a>(&'a self, default: &'a EngineRecognizer, langs: &[String]) -> &'a EngineRecognizer {
+    pub(crate) fn pre_pool_for(&self, width: u32, height: u32) -> crate::WorkPool<'_> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Initialize the native pool once on huge hi-res pages (>= 8 MP) so cold page-1
+            // preprocessing (grayscale, blank check, orientation resize) runs in parallel without
+            // eagerly spawning threads on normal or blank pages.
+            let pool = if u64::from(width) * u64::from(height) >= 8_000_000 {
+                Some(self.native_pool())
+            } else {
+                self.active_native_pool()
+            };
+            crate::WorkPool::from_native(pool)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (width, height);
+            crate::WorkPool::NONE
+        }
+    }
+
+    fn acquire_det_workspace(&self, cancel: &CancelToken) -> Result<DetWorkspaceGuard<'_>, OcrError> {
+        cancel.check()?;
+        {
+            let mut guard = self.det_workspace.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ws) = guard.take() {
+                return Ok(DetWorkspaceGuard { slot: &self.det_workspace, ws: Some(ws) });
+            }
+        }
+        let slot = Arc::downgrade(&self.det_workspace);
+        cancel.on_cancel(move || {
+            if let Some(slot) = slot.upgrade() {
+                let _g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                slot.1.notify_all();
+            }
+        });
+        let mut guard = self.det_workspace.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            if let Some(ws) = guard.take() {
+                return Ok(DetWorkspaceGuard { slot: &self.det_workspace, ws: Some(ws) });
+            }
+            guard = self.det_workspace.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn pick_rec<'a>(&'a self, default: &'a Recognizer, langs: &[String]) -> &'a Recognizer {
         for l in langs {
             let primary = l.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-            if let Some(r) = self.extra.iter().find(|r| r.meta.languages.contains(&primary)) {
+            if let Some(r) = self.extra.iter().find(|r| r.languages.contains(&primary)) {
                 return r;
             }
             if !primary.is_empty() {
@@ -549,7 +492,7 @@ impl PaddleEngine {
 
     /// The models this request uses: detector, recogniser (default or script-specific) and
     /// detection's longest side.
-    fn resolve_models<'a>(&'a self, options: &OcrOptions) -> (&'a EngineDetector, &'a EngineRecognizer, u32) {
+    fn resolve_models<'a>(&'a self, options: &OcrOptions) -> (&'a Detector, &'a Recognizer, u32) {
         let (det, rec, max_side) = match (&options.quality, &self.fast) {
             (Quality::Fast, Some((d, r))) if fast_rec_ok(&options.languages) => (d, r, self.config.det_max_side_fast),
             (Quality::Fast, Some((d, _))) => (d, &self.rec, self.config.det_max_side_fast),
@@ -567,16 +510,13 @@ impl PaddleEngine {
         let (w, h) = (image.width() as f32, image.height() as f32);
         let s = 256.0 / w.min(h);
         let (rw, rh) = ((w * s).round().max(224.0) as u32, (h * s).round().max(224.0) as u32);
-        let rgb = image.resize_rgb(rw, rh);
         let (ox, oy) = ((rw - 224) / 2, (rh - 224) / 2);
+        let rgb = image.resize_rgb_region_in(rw, rh, ox, oy, 224, 224, self.pre_pool_for(image.width(), image.height()));
         let mut data = vec![0f32; 3 * 224 * 224];
-        for y in 0..224usize {
-            for x in 0..224usize {
-                let p = rgb[(y + oy as usize) * rw as usize + x + ox as usize];
-                let bgr = [p[2] as usize, p[1] as usize, p[0] as usize];
-                for c in 0..3 {
-                    data[c * 224 * 224 + y * 224 + x] = IMAGENET_BGR_LUT[c][bgr[c]];
-                }
+        for (i, p) in rgb.iter().enumerate() {
+            let bgr = [p[2] as usize, p[1] as usize, p[0] as usize];
+            for c in 0..3 {
+                data[c * 224 * 224 + i] = IMAGENET_BGR_LUT[c][bgr[c]];
             }
         }
         let input = NdTensor::from_data([1, 3, 224, 224], data);
@@ -591,11 +531,11 @@ impl PaddleEngine {
 
 impl Engine for PaddleEngine {
     fn id(&self) -> &str { "paddle" }
-    fn name(&self) -> String { format!("paddle:{}+{}", self.det.name, self.rec.meta.name) }
+    fn name(&self) -> String { format!("paddle:{}+{}", self.det.name, self.rec.name) }
 
     fn name_for(&self, options: &OcrOptions) -> String {
         let (det, rec, _) = self.resolve_models(options);
-        format!("paddle:{}+{}", det.name, rec.meta.name)
+        format!("paddle:{}+{}", det.name, rec.name)
     }
 
     fn supports(&self, languages: &[String]) -> bool {
@@ -603,7 +543,7 @@ impl Engine for PaddleEngine {
         // Japanese; extra recognisers add other scripts.
         languages.iter().all(|l| {
             let p = l.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-            !NEEDS_EXTRA.contains(&p.as_str()) || self.extra.iter().any(|r| r.meta.languages.contains(&p))
+            !NEEDS_EXTRA.contains(&p.as_str()) || self.extra.iter().any(|r| r.languages.contains(&p))
         })
     }
 
@@ -616,10 +556,6 @@ impl Engine for PaddleEngine {
             eprintln!("paddle: det {:?} ({} boxes), rec {:?}", t1 - t0, detected.box_count(), t1.elapsed());
         }
         Ok(lines)
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
     }
 }
 
@@ -668,21 +604,14 @@ impl PaddleEngine {
         cancel.check()?;
         let (size, sx, sy) = DetSize::for_image(img, max_side)?;
         let regions = match &det.backend {
-            EngineBackend::Native(native) => {
-                let mut ws_guard = self.det_workspace.lock().unwrap_or_else(|e| e.into_inner());
-                cancel.check()?;
-                let pool = self.native_pool();
+            Backend::Native(native) => {
+                let mut ws_guard = self.acquire_det_workspace(cancel)?;
                 let ws = &mut *ws_guard;
-                let prob = native.run(pool, img, size, &mut ws.arena);
-                if cancel.is_cancelled() {
-                    ws.trim_outliers();
-                    return Err(OcrError::Cancelled);
-                }
-                let res = db_postprocess_with_buf(prob, size, det.params, Some(pool), &mut ws.active);
-                ws.trim_outliers();
-                res
+                let pool = self.native_pool();
+                let prob = native.run(pool, img, size, &mut ws.arena, cancel)?;
+                db_postprocess_with_buf(prob, size, det.params(), Some(pool), &mut ws.active)
             }
-            EngineBackend::Rten(model) => detect_rten(det.params, model, img, size, self.run_options())?,
+            Backend::Rten(model) => detect_rten(det.params(), model, img, size, self.run_options())?,
         };
         let mut boxes: Vec<(Strip, f32)> = regions.into_iter().map(|(q, s)| (q.map(|p| Point::new(p.x * sx, p.y * sy)), s)).collect();
         if verify && !boxes.is_empty() {
@@ -710,18 +639,18 @@ impl PaddleEngine {
         })
     }
 
-    fn read_lines_internal(&self, rec: &EngineRecognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+    fn read_lines_internal(&self, rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
         if boxes.is_empty() { return Ok(Vec::new()); }
         match &rec.backend {
-            EngineBackend::Native(native) => {
+            Backend::Native(native) => {
                 let mut arena = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
-                let res = read_lines_native(rec.meta.as_ref(), native, img, boxes, self.config.rec_batch, self.native_pool(), &mut arena, cancel);
+                let res = read_lines_native(rec, native, img, boxes, self.config.rec_batch, self.native_pool(), &mut arena, cancel);
                 arena.trim_outliers();
                 let mut guard = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() < 2 { guard.push(arena); }
                 res
             }
-            EngineBackend::Rten(model) => read_lines_rten(rec.meta.as_ref(), model, img, boxes, self.config.rec_batch, self.run_options(), cancel),
+            Backend::Rten(model) => read_lines_rten(rec, model, img, boxes, self.config.rec_batch, self.run_options(), cancel),
         }
     }
 
@@ -816,17 +745,17 @@ fn detect_rten(params: DetParams, model: &Model, img: ImageRef<'_>, size: DetSiz
 }
 
 /// Run text detection; returns line quads (text frame) and scores in image pixels.
-pub fn detect(det: &Detector, img: ImageRef<'_>, max_side: u32, run: Option<RunOptions>) -> Result<Vec<(Strip, f32)>, OcrError> {
+pub fn detect(det: &Detector, img: ImageRef<'_>, max_side: u32) -> Result<Vec<(Strip, f32)>, OcrError> {
     let (size, sx, sy) = DetSize::for_image(img, max_side)?;
     let params = det.params();
     let regions = match &det.backend {
-        StandaloneBackend::Native(native, _) if run.is_none() => {
+        Backend::Native(native) => {
             let pool = EnginePool::new(crate::native::physical_cores());
             let mut ws = DetWorkspace::default();
-            let prob = native.run(&pool, img, size, &mut ws.arena);
+            let prob = native.run(&pool, img, size, &mut ws.arena, &CancelToken::new())?;
             db_postprocess_with_buf(prob, size, params, Some(&pool), &mut ws.active)
         }
-        backend => detect_rten(params, backend.rten()?, img, size, run)?,
+        Backend::Rten(model) => detect_rten(params, model, img, size, None)?,
     };
     Ok(regions.into_iter().map(|(q, s)| (q.map(|p| Point::new(p.x * sx, p.y * sy)), s)).collect())
 }
@@ -1183,7 +1112,7 @@ fn db_postprocess_with_buf(prob: &[f32], size: DetSize, params: DetParams, pool:
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn read_lines_native(meta: RecMetaRef<'_>, native: &NativeRecModel, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, pool: &EnginePool, arena: &mut RecArena, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+fn read_lines_native(rec: &Recognizer, native: &NativeRecModel, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, pool: &EnginePool, arena: &mut RecArena, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     if boxes.is_empty() { return Ok(Vec::new()); }
     cancel.check()?;
     let plan = RecBatchPlan::new(boxes, batch);
@@ -1192,12 +1121,12 @@ fn read_lines_native(meta: RecMetaRef<'_>, native: &NativeRecModel, img: ImageRe
     for (i, line) in plan.lines().iter().enumerate() {
         let (tlen, tokens) = page.line_tokens(i);
         let step = line.padded_width() as f32 / tlen as f32 / line.width() as f32;
-        if let Some(decoded) = decode_line_from(meta, tokens, meta.chars.len(), step, line.strip) { out.push(decoded); }
+        if let Some(decoded) = decode_line_from(rec, tokens, rec.chars.len(), step, line.strip) { out.push(decoded); }
     }
     Ok(out)
 }
 
-fn read_lines_rten(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+fn read_lines_rten(rec: &Recognizer, model: &Model, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     use rayon::prelude::*;
     let plan = RecBatchPlan::new(boxes, batch);
     let chunks = plan.chunk_slices();
@@ -1205,7 +1134,7 @@ fn read_lines_rten(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, boxes
     // overlapping them keeps all cores busy.
     let decoded: Vec<Vec<(usize, Option<RawLine>)>> = chunks
         .par_iter()
-        .map(|chunk| read_chunk(meta, model, img, &plan, chunk, run.clone(), cancel))
+        .map(|chunk| read_chunk(rec, model, img, &plan, chunk, run.clone(), cancel))
         .collect::<Result<_, _>>()?;
     let mut results: Vec<Option<RawLine>> = (0..boxes.len()).map(|_| None).collect();
     for (i, l) in decoded.into_iter().flatten() {
@@ -1215,21 +1144,22 @@ fn read_lines_rten(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, boxes
 }
 
 /// Recognise each detected line.
-pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
     cancel.check()?;
-    let meta = rec.meta_ref();
-    if let StandaloneBackend::Native(native, _) = &rec.backend && run.is_none() {
-        let pool = EnginePool::new(crate::native::physical_cores());
-        let mut arena = RecArena::default();
-        return read_lines_native(meta, native, img, boxes, batch, &pool, &mut arena, cancel);
+    match &rec.backend {
+        Backend::Native(native) => {
+            let pool = EnginePool::new(crate::native::physical_cores());
+            let mut arena = RecArena::default();
+            read_lines_native(rec, native, img, boxes, batch, &pool, &mut arena, cancel)
+        }
+        Backend::Rten(model) => read_lines_rten(rec, model, img, boxes, batch, None, cancel),
     }
-    read_lines_rten(meta, rec.backend.rten()?, img, boxes, batch, run, cancel)
 }
 
-fn read_chunk(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, plan: &RecBatchPlan<'_>, chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
+fn read_chunk(rec: &Recognizer, model: &Model, img: ImageRef<'_>, plan: &RecBatchPlan<'_>, chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
     use rayon::prelude::*;
     let mut results = Vec::with_capacity(chunk.len());
     {
@@ -1272,8 +1202,8 @@ fn read_chunk(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, plan: &Rec
         if rows != chunk.len() || tlen == 0 {
             return Err(OcrError::Model(format!("invalid recognition output {:?}", out.shape())));
         }
-        if clen != meta.chars.len() {
-            return Err(OcrError::Model(format!("{}: {} classes but {} characters", meta.name, clen, meta.chars.len())));
+        if clen != rec.chars.len() {
+            return Err(OcrError::Model(format!("{}: {} classes but {} characters", rec.name, clen, rec.chars.len())));
         }
         let flat: std::borrow::Cow<'_, [f32]> = match out.data() {
             Some(slice) => std::borrow::Cow::Borrowed(slice),
@@ -1286,14 +1216,14 @@ fn read_chunk(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, plan: &Rec
             let tokens = probs.chunks_exact(clen).map(|row| {
                 row.iter().enumerate().fold((0, f32::MIN), |a, (k, &p)| if p > a.1 { (k, p) } else { a })
             });
-            results.push((i, decode_line_from(meta, tokens, clen, step, line.strip)));
+            results.push((i, decode_line_from(rec, tokens, clen, step, line.strip)));
         }
     }
     Ok(results)
 }
 
 /// Greedy CTC decode from per-timestep `(class, prob)` tokens into words along the line.
-fn decode_line_from(meta: RecMetaRef<'_>, tokens: impl Iterator<Item = (usize, f32)>, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
+fn decode_line_from(rec: &Recognizer, tokens: impl Iterator<Item = (usize, f32)>, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
     let mut chars: Vec<(usize, f32, f32)> = Vec::new();
     let mut prev = 0usize;
     for (t, (c, p)) in tokens.enumerate() {
@@ -1302,11 +1232,11 @@ fn decode_line_from(meta: RecMetaRef<'_>, tokens: impl Iterator<Item = (usize, f
         }
         prev = c;
     }
-    finish_decoded_chars(meta, chars, clen, strip)
+    finish_decoded_chars(rec, chars, clen, strip)
 }
 
 #[inline(never)]
-fn finish_decoded_chars(meta: RecMetaRef<'_>, chars: Vec<(usize, f32, f32)>, clen: usize, strip: &Strip) -> Option<RawLine> {
+fn finish_decoded_chars(rec: &Recognizer, chars: Vec<(usize, f32, f32)>, clen: usize, strip: &Strip) -> Option<RawLine> {
     let quad = strip.quad();
     let space = clen - 1;
     // Typical character pitch along the line, for word extents.
@@ -1321,7 +1251,7 @@ fn finish_decoded_chars(meta: RecMetaRef<'_>, chars: Vec<(usize, f32, f32)>, cle
         if cur.is_empty() {
             return;
         }
-        let text: String = cur.iter().map(|c| meta.chars[c.0].as_str()).collect();
+        let text: String = cur.iter().map(|c| rec.chars[c.0].as_str()).collect();
         let conf = cur.iter().map(|c| c.2).sum::<f32>() / cur.len() as f32;
         let s0 = (cur[0].1 - half).clamp(0.0, 1.0);
         let s1 = (cur[cur.len() - 1].1 + half).clamp(0.0, 1.0);
@@ -1333,7 +1263,7 @@ fn finish_decoded_chars(meta: RecMetaRef<'_>, chars: Vec<(usize, f32, f32)>, cle
             flush(&mut cur, &mut words);
             continue;
         }
-        let is_c = meta.chars[ch.0].chars().next().is_some_and(is_cjk);
+        let is_c = rec.chars[ch.0].chars().next().is_some_and(is_cjk);
         if is_c {
             flush(&mut cur, &mut words);
             cur.push(ch);
@@ -1346,7 +1276,7 @@ fn finish_decoded_chars(meta: RecMetaRef<'_>, chars: Vec<(usize, f32, f32)>, cle
     if words.is_empty() {
         return None;
     }
-    if meta.rtl {
+    if rec.rtl {
         for w in &mut words {
             w.text = rtl_logical(&w.text);
         }

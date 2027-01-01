@@ -211,16 +211,9 @@ impl<'a> WorkPool<'a> {
     #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))]
     pub const NONE: Self = Self(std::marker::PhantomData);
 
-    pub fn for_engine(engine: &'a dyn Engine) -> Self {
-        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-        {
-            Self(engine.as_any().and_then(|a| a.downcast_ref::<paddle::PaddleEngine>()).and_then(paddle::PaddleEngine::active_native_pool))
-        }
-        #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))]
-        {
-            let _ = engine;
-            Self::NONE
-        }
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    pub(crate) fn from_native(pool: Option<&'a native::EnginePool>) -> Self {
+        Self(pool)
     }
 
     // Function-pointer dispatch avoids emitting `FnOnce::call_once` vtable shims for `&dyn Fn`.
@@ -269,11 +262,50 @@ impl<'a> WorkPool<'a> {
     }
 }
 
+#[derive(Clone)]
+struct EngineSlot {
+    engine: Arc<dyn Engine>,
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    paddle: Option<Arc<paddle::PaddleEngine>>,
+}
+
+impl EngineSlot {
+    fn new(engine: Arc<dyn Engine>) -> Self {
+        Self {
+            engine,
+            #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+            paddle: None,
+        }
+    }
+
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    fn from_paddle(paddle: Arc<paddle::PaddleEngine>) -> Self {
+        Self { engine: paddle.clone(), paddle: Some(paddle) }
+    }
+
+    fn pre_pool_for(&self, width: u32, height: u32) -> WorkPool<'_> {
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        if let Some(p) = &self.paddle {
+            return p.pre_pool_for(width, height);
+        }
+        let _ = (width, height);
+        WorkPool::NONE
+    }
+
+    fn active_pool(&self) -> WorkPool<'_> {
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        if let Some(p) = &self.paddle {
+            return WorkPool::from_native(p.active_native_pool());
+        }
+        WorkPool::NONE
+    }
+}
+
 /// The OCR front end: a list of engines in order of preference, plus the
 /// shared post-processing (filtering, box refinement, layout, transform).
 #[derive(Clone, Default)]
 pub struct Ocr {
-    engines: Vec<Arc<dyn Engine>>,
+    engines: Vec<EngineSlot>,
 }
 
 impl Ocr {
@@ -283,16 +315,23 @@ impl Ocr {
 
     /// Add an engine. Engines added first are preferred.
     pub fn with_engine(mut self, e: impl Engine + 'static) -> Self {
-        self.engines.push(Arc::new(e));
+        let arc = Arc::new(e);
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        let paddle = (arc.clone() as Arc<dyn std::any::Any + Send + Sync>).downcast::<paddle::PaddleEngine>().ok();
+        self.engines.push(EngineSlot {
+            engine: arc,
+            #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+            paddle,
+        });
         self
     }
 
     pub fn push_engine(&mut self, e: Arc<dyn Engine>) {
-        self.engines.push(e);
+        self.engines.push(EngineSlot::new(e));
     }
 
     pub fn engines(&self) -> impl Iterator<Item = &dyn Engine> {
-        self.engines.iter().map(|e| e.as_ref())
+        self.engines.iter().map(|s| s.engine.as_ref())
     }
 
     /// The default set for this platform (see the README for why):
@@ -309,6 +348,9 @@ impl Ocr {
         {
             let dir = models_dir.map(Path::to_path_buf).unwrap_or_else(default_models_dir);
             match paddle::PaddleEngine::from_models_dir(&dir) {
+                #[cfg(not(target_arch = "wasm32"))]
+                Ok(p) => ocr.engines.push(EngineSlot::from_paddle(Arc::new(p))),
+                #[cfg(target_arch = "wasm32")]
                 Ok(p) => ocr.push_engine(Arc::new(p)),
                 Err(e) => missing = Some(e),
             }
@@ -329,19 +371,23 @@ impl Ocr {
         Ok(ocr)
     }
 
-    /// The engine a request would use.
-    pub fn pick(&self, options: &OcrOptions) -> Result<&Arc<dyn Engine>, OcrError> {
+    fn pick_slot(&self, options: &OcrOptions) -> Result<&EngineSlot, OcrError> {
         if let Some(id) = &options.engine {
             return self
                 .engines
                 .iter()
-                .find(|e| e.id() == id || e.name() == *id)
+                .find(|s| s.engine.id() == id || s.engine.name() == *id)
                 .ok_or_else(|| OcrError::NoEngine(format!("engine {id:?} not available")));
         }
         self.engines
             .iter()
-            .find(|e| e.supports(&options.languages))
+            .find(|s| s.engine.supports(&options.languages))
             .ok_or_else(|| OcrError::NoEngine(format!("no engine supports {:?}", options.languages)))
+    }
+
+    /// The engine a request would use.
+    pub fn pick(&self, options: &OcrOptions) -> Result<&Arc<dyn Engine>, OcrError> {
+        Ok(&self.pick_slot(options)?.engine)
     }
 
     /// Everything that decides what a request with `options` returns, apart from the
@@ -363,7 +409,7 @@ impl Ocr {
     }
 
     pub fn recognize_cancellable(&self, req: &OcrRequest<'_>, cancel: &CancelToken) -> Result<TextLayer, OcrError> {
-        let mut engine = self.pick(&req.options)?.clone();
+        let mut slot = self.pick_slot(&req.options)?;
         let image = req.image;
         let opts = &req.options;
         let region = match opts.region {
@@ -380,23 +426,24 @@ impl Ocr {
             None => PixelRect { x: 0, y: 0, width: image.width(), height: image.height() },
         };
         let sub = image.crop(region);
-        let pre_pool = WorkPool::for_engine(engine.as_ref());
+        let pre_pool = slot.pre_pool_for(sub.width(), sub.height());
         // One grayscale copy serves the blank check and box refinement.
         let gray = sub.to_gray_in(pre_pool);
         let blank = opts.skip_blank && gray.is_blank_in(px_per_mm(req.transform), pre_pool);
-        let mut raw = if blank { Vec::new() } else { engine.recognize(sub, opts, cancel)? };
+        let mut raw = if blank { Vec::new() } else { slot.engine.recognize(sub, opts, cancel)? };
         cancel.check()?;
         // Vision cannot read vertical CJK and returns nothing for it. When the
         // caller says the page is Chinese, Japanese or Korean, try the next
         // engine that supports the request.
         if raw.is_empty() && !blank && opts.engine.is_none() && wants_cjk(&opts.languages)
-            && let Some(next) = self.engines.iter().find(|e| !Arc::ptr_eq(e, &engine) && e.supports(&opts.languages)) {
-                engine = next.clone();
-                raw = engine.recognize(sub, opts, cancel)?;
-                cancel.check()?;
-            }
-        let post_pool = WorkPool::for_engine(engine.as_ref());
-        Ok(finish_text_layer_in(image, opts.refine_boxes.then_some(&gray), region, raw, opts, req.transform, engine.name_for(opts), post_pool))
+            && let Some(next) = self.engines.iter().find(|s| !Arc::ptr_eq(&s.engine, &slot.engine) && s.engine.supports(&opts.languages))
+        {
+            slot = next;
+            raw = slot.engine.recognize(sub, opts, cancel)?;
+            cancel.check()?;
+        }
+        let post_pool = slot.active_pool();
+        Ok(finish_text_layer_in(image, opts.refine_boxes.then_some(&gray), region, raw, opts, req.transform, slot.engine.name_for(opts), post_pool))
     }
 }
 
@@ -491,6 +538,6 @@ mod tests {
     fn cache_key_preserves_language_preference_order() {
         let a = crate::OcrOptions { languages: vec!["de".into(), "en".into()], ..Default::default() };
         let b = crate::OcrOptions { languages: vec!["en".into(), "de".into()], ..Default::default() };
-        assert_ne!(crate::cache_key("img", &a, "windows"), crate::cache_key("img", &b, "windows"));
+        assert_ne!(crate::cache_key("img", &a, "windows", "10.0"), crate::cache_key("img", &b, "windows", "10.0"));
     }
 }

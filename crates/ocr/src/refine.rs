@@ -252,27 +252,17 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     let cw = (ext.length().round() as usize).clamp(4, 6000);
     let ch = (ext.thickness().round() as usize).clamp(4, 600);
     sc.crop.resize(cw * ch, 0);
-    sc.rays.resize(4 * cw, 0.0);
-    let (top_x, rest) = sc.rays.split_at_mut(cw);
-    let (top_y, rest) = rest.split_at_mut(cw);
-    let (dx, dy) = rest.split_at_mut(cw);
-    let (cw_f, ch_f) = (cw as f32, ch as f32);
-    for x in 0..cw {
-        let s = (x as f32 + 0.5) / cw_f;
-        let (top, bot) = (ext.0[0].lerp(ext.0[1], s), ext.0[3].lerp(ext.0[2], s));
-        (top_x[x], top_y[x], dx[x], dy[x]) = (top.x, top.y, bot.x - top.x, bot.y - top.y);
-    }
-    let sampler = GrayRowSampler::new(gray, &ext);
+    let ch_f = ch as f32;
+    let sampler = GrayRowSampler::new(gray, &ext, cw, &mut sc.rays);
 
     // Threshold on the core band only, so neighbouring lines do not skew it.
     let core0 = (ch as f32 * pad_t / (1.0 + 2.0 * pad_t)) as usize;
     let core1 = ch - core0;
     let (mut h0, mut h1, mut h2, mut h3) = ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
     let total = ((core1 - core0) * cw) as u32;
-    let rays: [&[f32]; 4] = [&*top_x, &*top_y, &*dx, &*dy];
     for y in 0..ch {
         let (t, row) = ((y as f32 + 0.5) / ch_f, &mut sc.crop[y * cw..(y + 1) * cw]);
-        sampler.sample_row(rays, t, row);
+        sampler.sample_row(t, row);
         if (core0..core1).contains(&y) {
             let (chunks, rem) = row.as_chunks::<4>();
             for &[a, b, c, d] in chunks { h0[a as usize] += 1; h1[b as usize] += 1; h2[c as usize] += 1; h3[d as usize] += 1; }
