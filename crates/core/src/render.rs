@@ -32,8 +32,8 @@ impl PageTheme {
     pub const SAGE_INK: [u8; 3] = [0x1F, 0x2E, 0x24];
     pub const DARK_PAPER: [u8; 3] = [0x18, 0x18, 0x1A];
     pub const DARK_INK: [u8; 3] = [0xD8, 0xD8, 0xDA];
-    pub const DEFAULT_CUSTOM_PAPER: [u8; 3] = [0xFA, 0xF4, 0xE8];
-    pub const DEFAULT_CUSTOM_INK: [u8; 3] = [0x3B, 0x30, 0x26];
+    pub const DEFAULT_CUSTOM_PAPER: [u8; 3] = Self::CUSTOM_SWATCHES[0].0;
+    pub const DEFAULT_CUSTOM_INK: [u8; 3] = Self::CUSTOM_SWATCHES[0].1;
     /// Six curated `(paper, ink)` pairs for the Custom colour editor, in UI order:
     /// Cream, Soft green, Pale blue, Warm dark, Dark slate, Black.
     pub const CUSTOM_SWATCHES: [([u8; 3], [u8; 3]); 6] = [
@@ -78,9 +78,7 @@ impl PageTheme {
     pub fn keep_images(self) -> bool {
         match self {
             Self::NightInverted => false,
-            Self::Custom { paper, ink, invert_images } => {
-                !(invert_images && relative_luminance(paper) < relative_luminance(ink))
-            }
+            Self::Custom { invert_images, .. } => !(invert_images && self.is_dark()),
             _ => true,
         }
     }
@@ -93,26 +91,30 @@ impl PageTheme {
         }
     }
 
+    const fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
+        [r, g, b, 255]
+    }
+
     /// Opaque sRGB, also used behind tiles while a page is loading.
     pub const fn paper(self) -> [u8; 4] {
-        match self {
-            Self::Original => [255, 255, 255, 255],
-            Self::Sepia => [0xF6, 0xEE, 0xDB, 255],
-            Self::Sage => [0xE3, 0xEC, 0xE3, 255],
-            Self::Night | Self::NightInverted => [0x18, 0x18, 0x1A, 255],
-            Self::Custom { paper, .. } => [paper[0], paper[1], paper[2], 255],
-        }
+        Self::opaque(match self {
+            Self::Original => [255, 255, 255],
+            Self::Sepia => Self::SEPIA_PAPER,
+            Self::Sage => Self::SAGE_PAPER,
+            Self::Night | Self::NightInverted => Self::DARK_PAPER,
+            Self::Custom { paper, .. } => paper,
+        })
     }
 
     /// Opaque sRGB ink colour.
     pub const fn ink_color(self) -> [u8; 4] {
-        match self {
-            Self::Original => [0, 0, 0, 255],
-            Self::Sepia => [0x3C, 0x2F, 0x1D, 255],
-            Self::Sage => [0x1F, 0x2E, 0x24, 255],
-            Self::Night | Self::NightInverted => [0xD8, 0xD8, 0xDA, 255],
-            Self::Custom { ink, .. } => [ink[0], ink[1], ink[2], 255],
-        }
+        Self::opaque(match self {
+            Self::Original => [0, 0, 0],
+            Self::Sepia => Self::SEPIA_INK,
+            Self::Sage => Self::SAGE_INK,
+            Self::Night | Self::NightInverted => Self::DARK_INK,
+            Self::Custom { ink, .. } => ink,
+        })
     }
 
     pub fn to_bits(self) -> u64 {
@@ -123,12 +125,7 @@ impl PageTheme {
             Self::Sage => 3,
             Self::Custom { .. } => 4,
         };
-        let mut bits = kind;
-        if matches!(self, Self::NightInverted)
-            || matches!(self, Self::Custom { invert_images: true, .. } if self.is_dark())
-        {
-            bits |= 8;
-        }
+        let mut bits = kind | if self.keep_images() { 0 } else { 8 };
         if let Self::Custom { paper, ink, .. } = self {
             let p = (u64::from(paper[0]) << 16) | (u64::from(paper[1]) << 8) | u64::from(paper[2]);
             let i = (u64::from(ink[0]) << 16) | (u64::from(ink[1]) << 8) | u64::from(ink[2]);
@@ -226,31 +223,22 @@ impl PageAppearance {
     pub const fn id(self) -> &'static str {
         match self {
             Self::FollowApp => "follow-app",
-            Self::Original => "original",
-            Self::Sepia => "sepia",
-            Self::Sage => "sage",
-            Self::Dark => "dark",
-            Self::Custom => "custom",
+            other => other.preset(false).id(),
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         if s.eq_ignore_ascii_case("follow-app") || s.eq_ignore_ascii_case("system") {
-            Some(Self::FollowApp)
-        } else if s.eq_ignore_ascii_case("original") || s.eq_ignore_ascii_case("light") {
-            Some(Self::Original)
-        } else if s.eq_ignore_ascii_case("sepia") {
-            Some(Self::Sepia)
-        } else if s.eq_ignore_ascii_case("sage") {
-            Some(Self::Sage)
-        } else if s.eq_ignore_ascii_case("dark") || s.eq_ignore_ascii_case("night") {
-            Some(Self::Dark)
-        } else if s.eq_ignore_ascii_case("custom") {
-            Some(Self::Custom)
-        } else {
-            None
+            return Some(Self::FollowApp);
         }
+        Some(match PagePreset::parse(s)? {
+            PagePreset::Original => Self::Original,
+            PagePreset::Sepia => Self::Sepia,
+            PagePreset::Sage => Self::Sage,
+            PagePreset::Dark => Self::Dark,
+            PagePreset::Custom => Self::Custom,
+        })
     }
 
     pub const fn preset(self, app_dark: bool) -> PagePreset {
@@ -306,37 +294,18 @@ fn hex_body(s: &str) -> &str {
 }
 
 pub fn parse_hex_rgb_exact(s: &str) -> Option<[u8; 3]> {
-    let body = hex_body(s);
-    if body.len() != 6 || !body.is_ascii() {
-        return None;
-    }
-    let b = body.as_bytes();
-    let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
-    let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
-    let bl = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
-    Some([r, g, bl])
+    let &[r0, r1, g0, g1, b0, b1] = hex_body(s).as_bytes() else { return None };
+    Some([
+        hex_nibble(r0)? * 16 + hex_nibble(r1)?,
+        hex_nibble(g0)? * 16 + hex_nibble(g1)?,
+        hex_nibble(b0)? * 16 + hex_nibble(b1)?,
+    ])
 }
 
 pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
-    let body = hex_body(s);
-    if !body.is_ascii() {
-        return None;
-    }
-    let b = body.as_bytes();
-    match b.len() {
-        6 => {
-            let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
-            let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
-            let bl = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
-            Some([r, g, bl])
-        }
-        3 => {
-            let r = hex_nibble(b[0])? * 17;
-            let g = hex_nibble(b[1])? * 17;
-            let bl = hex_nibble(b[2])? * 17;
-            Some([r, g, bl])
-        }
-        _ => None,
+    match hex_body(s).as_bytes() {
+        &[r, g, b] => Some([hex_nibble(r)? * 17, hex_nibble(g)? * 17, hex_nibble(b)? * 17]),
+        _ => parse_hex_rgb_exact(s),
     }
 }
 
@@ -464,7 +433,7 @@ impl RenderRequest {
     }
     /// Like [`Self::page`], keeping `scale` at full `f64` precision for page-to-pixel mapping.
     pub fn page_f64(page: usize, scale: f64) -> Self {
-        Self { page, theme: PageTheme::Original, scale: scale as f32, scale_exact: Some(scale), region: None, annotations: true, no_zoom: true, threads: 0, display_list: true, provisional_ok: false, background: [255, 255, 255, 255], hidden_annot: None }
+        Self { scale_exact: Some(scale), ..Self::page(page, scale as f32) }
     }
     /// The exact scale of this request: the `f64` value from [`Self::page_f64`], or the
     /// widened `f32` from [`Self::page`].
