@@ -270,19 +270,6 @@ struct EngineSlot {
 }
 
 impl EngineSlot {
-    fn new(engine: Arc<dyn Engine>) -> Self {
-        Self {
-            engine,
-            #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-            paddle: None,
-        }
-    }
-
-    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-    fn from_paddle(paddle: Arc<paddle::PaddleEngine>) -> Self {
-        Self { engine: paddle.clone(), paddle: Some(paddle) }
-    }
-
     fn pre_pool_for(&self, width: u32, height: u32) -> WorkPool<'_> {
         #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
         if let Some(p) = &self.paddle {
@@ -327,7 +314,11 @@ impl Ocr {
     }
 
     pub fn push_engine(&mut self, e: Arc<dyn Engine>) {
-        self.engines.push(EngineSlot::new(e));
+        self.engines.push(EngineSlot {
+            engine: e,
+            #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+            paddle: None,
+        });
     }
 
     pub fn engines(&self) -> impl Iterator<Item = &dyn Engine> {
@@ -348,10 +339,7 @@ impl Ocr {
         {
             let dir = models_dir.map(Path::to_path_buf).unwrap_or_else(default_models_dir);
             match paddle::PaddleEngine::from_models_dir(&dir) {
-                #[cfg(not(target_arch = "wasm32"))]
-                Ok(p) => ocr.engines.push(EngineSlot::from_paddle(Arc::new(p))),
-                #[cfg(target_arch = "wasm32")]
-                Ok(p) => ocr.push_engine(Arc::new(p)),
+                Ok(p) => ocr = ocr.with_engine(p),
                 Err(e) => missing = Some(e),
             }
         }
@@ -426,6 +414,7 @@ impl Ocr {
             None => PixelRect { x: 0, y: 0, width: image.width(), height: image.height() },
         };
         let sub = image.crop(region);
+        cancel.check()?;
         let pre_pool = slot.pre_pool_for(sub.width(), sub.height());
         // One grayscale copy serves the blank check and box refinement.
         let gray = sub.to_gray_in(pre_pool);

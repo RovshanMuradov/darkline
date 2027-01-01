@@ -82,7 +82,7 @@ pub(crate) struct ResizePlan<'a> {
     img: ImageRef<'a>,
     dst_w: usize,
     dst_h: usize,
-    x_off: usize,
+    x_range: Range<usize>,
     kind: ResizeKind,
 }
 
@@ -101,7 +101,7 @@ impl<'a> ResizePlan<'a> {
         } else {
             ResizeKind::Up { sy, x_axis: BilerpAxis::new_range(img.width, x_range.clone(), sx) }
         };
-        Self { img, dst_w, dst_h, x_off: x_range.start, kind }
+        Self { img, dst_w, dst_h, x_range, kind }
     }
 
     #[inline] pub fn dst_w(&self) -> usize { self.dst_w }
@@ -109,8 +109,12 @@ impl<'a> ResizePlan<'a> {
 
     #[inline]
     fn local_range(&self, x_range: Range<usize>) -> Range<usize> {
-        debug_assert!(x_range.start >= self.x_off && x_range.end <= self.dst_w);
-        (x_range.start - self.x_off)..(x_range.end - self.x_off)
+        assert!(
+            x_range.start <= x_range.end && x_range.start >= self.x_range.start && x_range.end <= self.x_range.end,
+            "x_range {x_range:?} outside plan {:?}",
+            self.x_range,
+        );
+        (x_range.start - self.x_range.start)..(x_range.end - self.x_range.start)
     }
 
     #[cold] #[inline(never)]
@@ -147,11 +151,10 @@ impl<'a> ResizePlan<'a> {
         div_box(a, (bx1 - bx0) * dy)
     }
 
-    fn down_opaque_row<'s>(&self, oy: usize, x_range: Range<usize>, row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
-        let ResizeKind::Down { sy, x_bounds } = &self.kind else { return None };
-        let local = self.local_range(x_range);
-        let (y0u, y1u) = box_span(oy, *sy, self.img.height);
-        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[local.start].0, x_bounds[local.end - 1].1);
+    fn down_opaque_row<'s>(&self, oy: usize, sy: f32, x_bounds: &[(usize, usize)], row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
+        let (first, last) = (x_bounds.first()?, x_bounds.last()?);
+        let (y0u, y1u) = box_span(oy, sy, self.img.height);
+        let (dy, sx0, sx1) = (y1u - y0u, first.0, last.1);
         if dy > (u32::MAX / 255) as usize { return None; }
         let span = sx1 - sx0;
         row_sum.resize(span, [0; 4]);
@@ -177,14 +180,16 @@ impl<'a> ResizePlan<'a> {
 
     fn write_rgb_row(&self, oy: usize, x_range: Range<usize>, dst: &mut [[u8; 3]], row_sum: &mut Vec<[u32; 4]>) {
         if x_range.is_empty() { return; }
-        if let (ResizeKind::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&self.kind, self.down_opaque_row(oy, x_range.clone(), row_sum)) {
-            let local = self.local_range(x_range);
-            for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[local]) {
-                *out = Self::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8);
+        if let ResizeKind::Down { sy, x_bounds } = &self.kind {
+            let bounds = &x_bounds[self.local_range(x_range.clone())];
+            if let Some((sx0, dy, rsum)) = self.down_opaque_row(oy, *sy, bounds, row_sum) {
+                for (out, &(bx0, bx1)) in dst.iter_mut().zip(bounds) {
+                    *out = Self::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8);
+                }
+                return;
             }
-        } else {
-            self.write_rgb_row_slow(oy, x_range, dst);
         }
+        self.write_rgb_row_slow(oy, x_range, dst);
     }
 
     /// Resized & ImageNet-BGR-LUT-normalized NHWC row slice `x_range` of row `oy`
@@ -195,9 +200,10 @@ impl<'a> ResizePlan<'a> {
         let lut = &IMAGENET_BGR_LUT;
         let local = self.local_range(x_range.clone());
         match &self.kind {
-            ResizeKind::Down { x_bounds, .. } => {
-                if let Some((sx0, dy, rsum)) = self.down_opaque_row(oy, x_range.clone(), row_sum_scratch) {
-                    for (dst, &(bx0, bx1)) in out_bgr[..x_range.len() * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[local]) {
+            ResizeKind::Down { sy, x_bounds } => {
+                let bounds = &x_bounds[local];
+                if let Some((sx0, dy, rsum)) = self.down_opaque_row(oy, *sy, bounds, row_sum_scratch) {
+                    for (dst, &(bx0, bx1)) in out_bgr[..x_range.len() * 3].as_chunks_mut::<3>().0.iter_mut().zip(bounds) {
                         let [r, g, b] = Self::box_avg(rsum, bx0, bx1, sx0, dy);
                         *dst = [lut[0][b], lut[1][g], lut[2][r]];
                     }
@@ -339,15 +345,15 @@ impl<'a> ImageRef<'a> {
     #[cfg(feature = "paddle")]
     #[inline(never)]
     pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
-        self.resize_rgb_region_in(w, h, 0, 0, w, h, WorkPool::NONE)
+        self.resize_rgb_region_in(w, h, PixelRect { x: 0, y: 0, width: w, height: h }, WorkPool::NONE)
     }
 
-    /// Resize to `rw` x `rh` RGB and compute only the `(ox..ox+cw, oy..oy+ch)` window
+    /// Resize to `rw` x `rh` RGB and compute only the `crop` window
     /// (bit-exact with cropping [`ImageRef::resize_rgb`], without full-width allocations).
     #[cfg(feature = "paddle")]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resize_rgb_region_in(&self, rw: u32, rh: u32, ox: u32, oy: u32, cw: u32, ch: u32, pool: WorkPool<'_>) -> Vec<[u8; 3]> {
+    pub(crate) fn resize_rgb_region_in(&self, rw: u32, rh: u32, crop: PixelRect, pool: WorkPool<'_>) -> Vec<[u8; 3]> {
+        let PixelRect { x: ox, y: oy, width: cw, height: ch } = crop;
         assert!(ox <= rw && cw <= rw - ox && oy <= rh && ch <= rh - oy, "resize region out of bounds");
         let (nw, nh) = (cw as usize, ch as usize);
         let mut out = vec![[0u8; 3]; nw.checked_mul(nh).expect("resize dimensions overflow")];
@@ -715,7 +721,7 @@ mod tests {
                 let rgba = synthetic_rgba(sw, sh, with_alpha);
                 let img = ImageRef::new(&rgba, sw, sh, sw as usize * 4).unwrap();
                 let full = img.resize_rgb(rw, rh);
-                let region = img.resize_rgb_region_in(rw, rh, ox, oy, cw, ch, WorkPool::NONE);
+                let region = img.resize_rgb_region_in(rw, rh, PixelRect { x: ox, y: oy, width: cw, height: ch }, WorkPool::NONE);
                 assert_eq!(region.len(), (cw * ch) as usize);
                 // Also verify against the scalar slow oracle directly (covers dy > 8 SIMD path).
                 let plan = ResizePlan::new_x_range(
@@ -745,7 +751,7 @@ mod tests {
         let img = ImageRef::new(&strip, 20_000, 1, 20_000 * 4).unwrap();
         let (rw, rh) = (5_120_000u32, 256u32);
         let (ox, oy) = ((rw - 224) / 2, (rh - 224) / 2);
-        let crop = img.resize_rgb_region_in(rw, rh, ox, oy, 224, 224, WorkPool::NONE);
+        let crop = img.resize_rgb_region_in(rw, rh, PixelRect { x: ox, y: oy, width: 224, height: 224 }, WorkPool::NONE);
         assert_eq!(crop.len(), 224 * 224);
         // Every row of a height-1 strip is identical.
         for y in 1..224 {
