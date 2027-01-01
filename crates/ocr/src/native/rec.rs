@@ -1,29 +1,140 @@
 //! Native NHWC inference engine for `PP-OCRv6_small_rec` and `PP-OCRv6_tiny_rec`.
-//! Bit-exact 2-rib line cropping, LPT parallel execution on `EnginePool`, and page-wide blocked CTC GEMM.
-#![allow(clippy::too_many_arguments)]
+//! LPT parallel execution on `EnginePool` and page-wide blocked CTC GEMM.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
-use crate::native::blocks::{
-    match_backbone_block, match_conv, match_gelu, match_hardswish, match_silu, match_stem_v6,
-    pack_dense_conv, BackboneBlock, Cursor, DenseConv, RawConv, StemInput, StemV6,
+use super::blocks::{
+    match_backbone_block, match_dense_conv, match_dense_conv_squeeze_bn, match_dw_conv,
+    match_dw_conv_squeeze_bn, match_gelu, match_hardswish, match_silu, match_stem_v6,
+    BackboneBlock, Cursor, DenseConv, RawDenseConv, StemInput, StemV6,
 };
-use crate::native::conv::{avgpool_3x2_nhwc, conv_dense_row, dw_conv_nhwc, layernorm_rows, svtr_mha_head_from_qkv, DwWeights};
-use crate::native::gemm::{ctc_argmax_cond_softmax, gemm_packed, has_avx2_fma, Activation, Output, PackedB, PanelWidth};
-use crate::native::onnx::parse_onnx;
-use crate::native::pool::{par_or_single, par_or_single_with, AlignedBuf, EnginePool, LineBufs, RecArena, ThreadScratch};
-use crate::paddle::Strip;
+use super::conv::{
+    avgpool_3x2_nhwc, conv_dense_row, dw_conv_nhwc, layernorm_rows, svtr_mha_head_from_qkv,
+    Conv2d, ConvAxis, DwWeights, Hw, InGrid, OutRow,
+};
+use super::gemm::{ctc_argmax_cond_softmax, gemm_packed, Activation, Output, PackedB, PanelWidth};
+use super::onnx::parse_onnx;
+use super::pool::{ensure_vec, par_or_single, par_or_single_with, AlignedBuf, EnginePool, ThreadScratch};
+use crate::geom::Strip;
+use crate::simd_img::{crop_line_nhwc, REC_H};
 use crate::{CancelToken, ImageRef, OcrError};
 
-struct Linear(PackedB, AlignedBuf);
-impl Linear {
-    #[inline(never)] fn from_pw_conv(rc: RawConv<'_>, ic: usize) -> Option<Self> { rc.is_pw(ic).then(|| Linear(rc.pack_w(PanelWidth::auto_kn(rc.ic, rc.oc)), rc.bias_or_zero())) }
-    fn run(&self, pool: Option<&EnginePool>, inp: &[f32], out: &mut [f32], rows: usize, act: Activation) { gemm_packed(pool, inp, &self.0, out, rows, Output::Write(Some(self.1.as_slice()), act)); }
-    fn add(&self, pool: Option<&EnginePool>, inp: &[f32], out: &mut [f32], rows: usize) { gemm_packed(pool, inp, &self.0, out, rows, Output::Add(self.1.as_slice())); }
+/// Maximum padded pixel columns (`chunk.len() * bw`) in one recognition batch, bounding peak
+/// input and CTC output tensor memory on wide/dense pages while still batching normal lines.
+const MAX_REC_BATCH_WIDTH: usize = 4096;
+
+/// One validated line scheduled for recognition (`width <= t_steps * 8`, `padded_width = t_steps * 8`).
+pub(crate) struct PlannedLine<'a> {
+    pub strip: &'a Strip,
+    width: NonZeroUsize,
+    t_steps: NonZeroUsize,
 }
 
-struct LayerNorm(AlignedBuf, AlignedBuf, f32);
-impl LayerNorm { fn run(&self, inp: &[f32], rows: usize, d: usize, out: &mut [f32]) { layernorm_rows(inp, rows, d, self.0.as_slice(), self.1.as_slice(), self.2, out); } }
+impl<'a> PlannedLine<'a> {
+    #[inline] pub fn width(&self) -> usize { self.width.get() }
+    #[inline] pub fn t_steps(&self) -> usize { self.t_steps.get() }
+    #[inline] pub fn padded_width(&self) -> usize { self.t_steps.get() * 8 }
+}
+
+/// Validated recognition schedule shared between native and `rten` backends (same batch padding so
+/// `ReduceMean` is bit-exact, plus a construction-guaranteed duplicate-free `asc_order` permutation).
+pub(crate) struct RecBatchPlan<'a> {
+    lines: Vec<PlannedLine<'a>>,
+    asc_order: Vec<usize>,
+    chunks: Vec<Range<usize>>,
+}
+
+impl<'a> RecBatchPlan<'a> {
+    pub fn new(boxes: &'a [(Strip, f32)], max_batch: usize) -> Self {
+        let max_batch = max_batch.max(1);
+        let widths: Vec<usize> = boxes
+            .iter()
+            .map(|(q, _)| ((REC_H as f32 * q.length() / q.thickness().max(1.0)).round() as usize).clamp(16, 4000))
+            .collect();
+        let mut asc_order: Vec<usize> = (0..boxes.len()).collect();
+        asc_order.sort_by_key(|&i| widths[i]);
+
+        let padded = |w: usize| w.max(64).next_multiple_of(8);
+        let mut chunks = Vec::new();
+        let mut line_t = vec![0usize; boxes.len()];
+        let mut start = 0;
+        while start < asc_order.len() {
+            let mut end = start + 1;
+            while end < asc_order.len() && end - start < max_batch {
+                let bw = padded(widths[asc_order[end]]);
+                if (end - start + 1) * bw > MAX_REC_BATCH_WIDTH { break; }
+                end += 1;
+            }
+            let bw = padded(widths[asc_order[end - 1]]);
+            for &i in &asc_order[start..end] { line_t[i] = bw / 8; }
+            chunks.push(start..end);
+            start = end;
+        }
+        let lines = boxes
+            .iter()
+            .zip(widths)
+            .zip(line_t)
+            .map(|(((strip, _), w), t)| PlannedLine {
+                strip,
+                width: NonZeroUsize::new(w).unwrap(),
+                t_steps: NonZeroUsize::new(t).unwrap(),
+            })
+            .collect();
+        Self { lines, asc_order, chunks }
+    }
+
+    #[inline] pub fn len(&self) -> usize { self.lines.len() }
+    #[inline] pub fn lines(&self) -> &[PlannedLine<'a>] { &self.lines }
+    #[inline] pub fn chunks(&self) -> impl Iterator<Item = &[usize]> { self.chunks.iter().map(|r| &self.asc_order[r.clone()]) }
+    #[inline] pub fn chunk_slices(&self) -> Vec<&[usize]> { self.chunks().collect() }
+}
+
+#[derive(Default)]
+struct LineBufs { a: AlignedBuf, b: AlignedBuf, c: AlignedBuf, qkv: AlignedBuf }
+
+#[derive(Default)]
+pub(crate) struct RecArena {
+    hidden_page: AlignedBuf,
+    scratch: Vec<ThreadScratch>,
+    line_bufs: Vec<LineBufs>,
+}
+
+impl RecArena {
+    fn ensure_scratch(&mut self, n: usize) { ensure_vec(&mut self.scratch, n); ensure_vec(&mut self.line_bufs, n); }
+
+    #[inline(never)]
+    pub fn trim_outliers(&mut self) {
+        const MAX_LINE: usize = 1_048_576; // 4 MiB
+        self.hidden_page.shrink_if_gt(MAX_LINE);
+        for s in &mut self.scratch { s.trim(524_288); }
+        for lb in &mut self.line_bufs {
+            for b in [&mut lb.a, &mut lb.b, &mut lb.c] { b.shrink_if_gt(MAX_LINE); }
+            lb.qkv.shrink_if_gt(524_288);
+        }
+    }
+}
+
+struct Linear { w: PackedB, bias: AlignedBuf }
+impl Linear {
+    #[inline(never)]
+    fn from_pw_conv(rc: RawDenseConv<'_>, ic: usize) -> Option<Self> {
+        rc.is_pw(ic).then(|| Linear { w: rc.pack_w(PanelWidth::auto_kn(rc.ic, rc.oc)), bias: rc.bias_or_zero() })
+    }
+    fn run(&self, pool: Option<&EnginePool>, inp: &[f32], out: &mut [f32], rows: usize, act: Activation) {
+        gemm_packed(pool, inp, &self.w, out, rows, Output::Write(Some(self.bias.as_slice()), act));
+    }
+    fn add(&self, pool: Option<&EnginePool>, inp: &[f32], out: &mut [f32], rows: usize) {
+        gemm_packed(pool, inp, &self.w, out, rows, Output::Add(self.bias.as_slice()));
+    }
+}
+
+struct LayerNorm { gamma: AlignedBuf, beta: AlignedBuf, eps: f32 }
+impl LayerNorm {
+    fn run(&self, inp: &[f32], rows: usize, d: usize, out: &mut [f32]) {
+        layernorm_rows(inp, rows, d, self.gamma.as_slice(), self.beta.as_slice(), self.eps, out);
+    }
+}
 
 struct SvtrBlock { ln1: LayerNorm, qkv: Linear, num_heads: usize, scale: f32, proj: Linear, ln2: LayerNorm, ffn1: Linear, ffn2: Linear }
 enum RecStem { V6(Box<StemV6>), Tiny { conv0: DenseConv, conv1: DenseConv } }
@@ -33,8 +144,18 @@ enum RecNeck {
 }
 
 pub(crate) struct NativeRecModel { stem: RecStem, blocks: Vec<BackboneBlock>, neck: RecNeck, ctc: Linear }
-pub(crate) struct RecognizedPage { pub classes: Vec<u32>, pub probs: Vec<f32>, pub offsets: Vec<usize> }
-impl NativeRecModel { pub fn num_classes(&self) -> usize { self.ctc.0.n } }
+pub(crate) struct RecognizedPage { classes: Vec<u32>, probs: Vec<f32>, offsets: Vec<usize> }
+
+impl RecognizedPage {
+    /// Per-timestep `(class, prob)` tokens for line `i` together with its timestep count.
+    #[inline]
+    pub fn line_tokens(&self, i: usize) -> (usize, impl Iterator<Item = (usize, f32)> + '_) {
+        let range = self.offsets[i]..self.offsets[i + 1];
+        (range.len(), self.classes[range.clone()].iter().zip(&self.probs[range]).map(|(&c, &p)| (c as usize, p)))
+    }
+}
+
+impl NativeRecModel { pub fn num_classes(&self) -> usize { self.ctc.w.n } }
 
 // ---------- Graph Matchers ----------
 
@@ -44,7 +165,7 @@ fn match_linear<'a>(c: &Cursor<'a>, inp: &str, exp_k: usize, exp_n: Option<usize
     let (&[k, n], ws) = c.init_f32(mm.inputs[1])? else { return None };
     if k != exp_k || k > 1024 || n > 65_536 || exp_n.is_some_and(|e| n != e) { return None; }
     let (out, bs) = c.binary_init_f32("Add", mm.output, n)?;
-    Some((Linear(PackedB::from_matmul_kn(ws, k, n, panel.unwrap_or_else(|| PanelWidth::auto_kn(k, n))), AlignedBuf::from_slice(bs)), out))
+    Some((Linear { w: PackedB::from_matmul_kn(ws, k, n, panel.unwrap_or_else(|| PanelWidth::auto_kn(k, n))), bias: AlignedBuf::from_slice(bs) }, out))
 }
 
 #[inline(never)]
@@ -55,7 +176,7 @@ fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm
     let (add_eps, eps) = c.binary_scalar("Add", c.unary_attr_ints("ReduceMean", pow, "axes", &[-1])?)?;
     let (mul, gamma) = c.binary_init_f32("Mul", c.binary("Div", sub, c.unary("Sqrt", add_eps)?)?, d)?;
     let (out, beta) = c.binary_init_f32("Add", mul, d)?;
-    Some((LayerNorm(AlignedBuf::from_slice(gamma), AlignedBuf::from_slice(beta), eps), out))
+    Some((LayerNorm { gamma: AlignedBuf::from_slice(gamma), beta: AlignedBuf::from_slice(beta), eps }, out))
 }
 
 #[inline(never)]
@@ -86,7 +207,7 @@ fn match_svtr_block<'a>(c: &Cursor<'a>, x: &str, dim: usize) -> Option<(SvtrBloc
     let res1 = c.comm("Add", x, proj_out)?;
     let (ln2, ln2_out) = match_layernorm(c, res1, dim)?;
     let (ffn1, ffn1_out) = match_linear(c, ln2_out, dim, None, None)?;
-    let (ffn2, ffn2_out) = match_linear(c, match_silu(c, ffn1_out)?, ffn1.0.n, Some(dim), None)?;
+    let (ffn2, ffn2_out) = match_linear(c, match_silu(c, ffn1_out)?, ffn1.w.n, Some(dim), None)?;
     Some((SvtrBlock { ln1, qkv, num_heads, scale, proj, ln2, ffn1, ffn2 }, c.comm("Add", res1, ffn2_out)?))
 }
 
@@ -107,7 +228,7 @@ fn match_backbone<'a>(c: &Cursor<'a>, mut cur: &'a str, mut cur_c: usize) -> Opt
 
 #[inline(never)]
 fn match_pw_silu<'a>(c: &Cursor<'a>, inp: &str, ic: usize, exp_oc: Option<usize>) -> Option<(Linear, &'a str, usize)> {
-    let rc = match_conv(c, inp, false)?;
+    let rc = match_dense_conv(c, inp)?;
     if exp_oc.is_some_and(|o| rc.oc != o) { return None; }
     let (oc, out) = (rc.oc, match_silu(c, rc.out_name)?);
     Some((Linear::from_pw_conv(rc, ic)?, out, oc))
@@ -117,8 +238,8 @@ fn match_pw_silu<'a>(c: &Cursor<'a>, inp: &str, ic: usize, exp_oc: Option<usize>
 fn match_small_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<(RecNeck, &'a str, usize)> {
     let (shortcut, sc_silu, svtr_dim) = match_pw_silu(c, pool_out, cur_c, None)?;
     let (proj_in, pin_silu, _) = match_pw_silu(c, pool_out, cur_c, Some(svtr_dim))?;
-    let dw_raw = match_conv(c, pin_silu, false)?;
-    if !dw_raw.is_dw_k(1, 7, svtr_dim) { return None; }
+    let dw_raw = match_dw_conv(c, pin_silu)?;
+    if !dw_raw.has_k(1, 7, svtr_dim) { return None; }
     let (dw_silu, local_dw) = (match_silu(c, dw_raw.out_name)?, dw_raw.into_dw());
     let local_add = c.comm("Add", pin_silu, dw_silu)?;
 
@@ -143,25 +264,25 @@ fn match_small_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<
 #[inline(never)]
 fn match_tiny_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<(RecNeck, &'a str, usize)> {
     let tr1 = c.transpose(c.transpose(c.unary_attr_ints("Squeeze", pool_out, "axes", &[2])?, &[0, 2, 1])?, &[0, 2, 1])?;
-    let dw_raw = match_conv(c, c.unary_attr_ints("Unsqueeze", tr1, "axes", &[2])?, true)?;
-    if !dw_raw.is_dw_k(1, 5, cur_c) { return None; }
+    let dw_raw = match_dw_conv_squeeze_bn(c, c.unary_attr_ints("Unsqueeze", tr1, "axes", &[2])?)?;
+    if !dw_raw.has_k(1, 5, cur_c) { return None; }
     let ((hs1, a1, b1), dw) = (match_hardswish(c, dw_raw.out_name)?, dw_raw.into_dw());
-    let pw_raw = match_conv(c, c.unary_attr_ints("Unsqueeze", hs1, "axes", &[2])?, true)?;
+    let pw_raw = match_dense_conv_squeeze_bn(c, c.unary_attr_ints("Unsqueeze", hs1, "axes", &[2])?)?;
     if pw_raw.oc != cur_c { return None; }
     let ((hs2, a2, b2), pw) = (match_hardswish(c, pw_raw.out_name)?, Linear::from_pw_conv(pw_raw, cur_c)?);
     let (lin0, l0_out) = match_linear(c, c.transpose(hs2, &[0, 2, 1])?, cur_c, None, None)?;
-    let k_ctc = lin0.0.n;
+    let k_ctc = lin0.w.n;
     Some((RecNeck::TinyNeck { dw, dw_hs: Activation::HardSwish { alpha: a1, beta: b1 }, pw, pw_hs: Activation::HardSwish { alpha: a2, beta: b2 }, lin0 }, l0_out, k_ctc))
 }
 
 #[inline(never)]
 fn match_tiny_stem<'a>(c: &Cursor<'a>, inp: &str) -> Option<(RecStem, &'a str, usize)> {
-    let rc0 = match_conv(c, inp, false)?;
+    let rc0 = match_dense_conv(c, inp)?;
     if !rc0.is_dense(3, 2, 3) { return None; }
-    let rc1 = match_conv(c, match_gelu(c, rc0.out_name)?, false)?;
+    let rc1 = match_dense_conv(c, match_gelu(c, rc0.out_name)?)?;
     if !rc1.is_dense(3, 2, rc0.oc) { return None; }
     let (out, ch) = (rc1.out_name, rc1.oc);
-    Some((RecStem::Tiny { conv0: pack_dense_conv(rc0)?, conv1: pack_dense_conv(rc1)? }, out, ch))
+    Some((RecStem::Tiny { conv0: rc0.into_dense(), conv1: rc1.into_dense() }, out, ch))
 }
 
 /// Strictly match and compile `PP-OCRv6_small_rec` or `PP-OCRv6_tiny_rec`; `None` falls back to `rten`.
@@ -180,213 +301,103 @@ pub(crate) fn try_load_rec(onnx_bytes: &[u8]) -> Option<NativeRecModel> {
     (c.unary_attr_i("Softmax", logits, "axis", 2)? == graph.output && c.is_eof()).then_some(NativeRecModel { stem, blocks, neck, ctc })
 }
 
-// ---------- Bit-exact NHWC Line Cropping (AVX2 2-rib fast path + exact scalar oracle) ----------
-
-const REC_H: usize = 48;
-
-/// Crop one line strip into NHWC `[48, bw, 3]` normalized to `[-1, 1]` BGR (`p0 + t*(p1 - p0)`, zero drift).
-#[inline(never)]
-pub(crate) fn crop_line_nhwc(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, dst: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2")
-        && let Some(ribs) = strip.two_ribs()
-        && img.width() >= 2 && img.height() >= 2 && img.width().max(img.height()) <= 1 << 20
-    {
-        let (max_x, max_y) = (img.width() as f32 - 1.51, img.height() as f32 - 1.51);
-        if [ribs.0, ribs.1, ribs.2, ribs.3].iter().all(|p| p.x >= 0.51 && p.x <= max_x && p.y >= 0.51 && p.y <= max_y) {
-            let k = ((strip.thickness() / REC_H as f32).ceil() as usize).clamp(1, 4);
-            dst[..REC_H * bw * 3].fill(0.0);
-            unsafe { crop_line_2rib_interior_avx2(img, strip, ribs, wi, bw, k, dst) };
-            return;
-        }
-    }
-    crop_line_nhwc_scalar(img, strip, wi, bw, dst);
-}
-
-#[inline(never)]
-fn crop_line_scalar_row(img: ImageRef<'_>, strip: &Strip, wi: usize, k: usize, v: usize, u_range: Range<usize>, dst_row: &mut [f32]) {
-    let (wi_f, h_f, k_f, n_f) = (wi as f32, REC_H as f32, k as f32, (k * k) as f32);
-    for u in u_range {
-        let mut acc = [0.0f32; 3];
-        for sy in 0..k {
-            let t = (v as f32 + (sy as f32 + 0.5) / k_f) / h_f;
-            for sx in 0..k {
-                let p = strip.at((u as f32 + (sx as f32 + 0.5) / k_f) / wi_f, t);
-                let px = img.sample(p.x, p.y);
-                for c in 0..3 { acc[c] += px[c]; }
-            }
-        }
-        for (dst_c, acc_c) in dst_row[u * 3..u * 3 + 3].iter_mut().zip([acc[2], acc[1], acc[0]]) { *dst_c = (acc_c / n_f / 255.0 - 0.5) / 0.5; }
-    }
-}
-
-/// Portable scalar oracle for `crop_line_nhwc` (exact IEEE division matching `paddle::read_chunk`).
-#[inline(never)]
-pub(crate) fn crop_line_nhwc_scalar(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, dst: &mut [f32]) {
-    dst[..REC_H * bw * 3].fill(0.0);
-    let k = ((strip.thickness() / REC_H as f32).ceil() as usize).clamp(1, 4);
-    for v in 0..REC_H { crop_line_scalar_row(img, strip, wi, k, v, 0..wi, &mut dst[v * bw * 3..(v + 1) * bw * 3]); }
-}
-
-/// Bit-exact non-FMA AVX2 2-rib interior line crop (`k in 1..=4`, exact IEEE divs for `to_bits()` parity).
-#[cfg(target_arch = "x86_64")]
-#[inline(never)] #[target_feature(enable = "avx2")]
-unsafe fn crop_line_2rib_interior_avx2(img: ImageRef<'_>, strip: &Strip, ribs: (crate::Point, crate::Point, crate::Point, crate::Point), wi: usize, bw: usize, k: usize, dst: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let ((tl, bl, tr, br), data, stride) = (ribs, img.data().as_ptr(), img.stride());
-    let (wi_f, h_f, k_f, n_f) = (wi as f32, REC_H as f32, k as f32, (k * k) as f32);
-    let (v_tlx, v_tly, v_blx, v_bly) = (_mm256_set1_ps(tl.x), _mm256_set1_ps(tl.y), _mm256_set1_ps(bl.x), _mm256_set1_ps(bl.y));
-    let (v_dtx, v_dty, v_dbx, v_dby) = (_mm256_set1_ps(tr.x - tl.x), _mm256_set1_ps(tr.y - tl.y), _mm256_set1_ps(br.x - bl.x), _mm256_set1_ps(br.y - bl.y));
-    let (v_wi, v_half, v_one, v_255, v_two, v_n, lanes07) = (_mm256_set1_ps(wi_f), _mm256_set1_ps(0.5), _mm256_set1_ps(1.0), _mm256_set1_ps(255.0), _mm256_set1_ps(2.0), _mm256_set1_ps(n_f), _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0));
-    let lerp = |a, d, t| _mm256_add_ps(a, _mm256_mul_ps(d, t));
-    let sample8 = |px: __m256, py: __m256| -> Option<[__m256; 3]> {
-        let (fx, fy) = (_mm256_sub_ps(px, v_half), _mm256_sub_ps(py, v_half));
-        let (x0_v, y0_v) = (_mm256_cvttps_epi32(fx), _mm256_cvttps_epi32(fy));
-        let (tx, ty) = (_mm256_sub_ps(fx, _mm256_cvtepi32_ps(x0_v)), _mm256_sub_ps(fy, _mm256_cvtepi32_ps(y0_v)));
-        let (mut x0s, mut y0s, mut p, mut all_opaque) = ([0i32; 8], [0i32; 8], [[0i32; 8]; 4], u64::MAX);
-        unsafe { _mm256_storeu_si256(x0s.as_mut_ptr().cast(), x0_v); _mm256_storeu_si256(y0s.as_mut_ptr().cast(), y0_v); }
-        for i in 0..8 {
-            let o0 = y0s[i] as usize * stride + x0s[i] as usize * 4;
-            let (p0, p1) = unsafe { (std::ptr::read_unaligned(data.add(o0) as *const u64), std::ptr::read_unaligned(data.add(o0 + stride) as *const u64)) };
-            all_opaque &= p0 & p1;
-            (p[0][i], p[1][i], p[2][i], p[3][i]) = (p0 as u32 as i32, (p0 >> 32) as u32 as i32, p1 as u32 as i32, (p1 >> 32) as u32 as i32);
-        }
-        if (all_opaque & 0xFF00_0000_FF00_0000) != 0xFF00_0000_FF00_0000 { return None; }
-        unsafe {
-            let ld = |q: &[i32; 8]| _mm256_loadu_si256(q.as_ptr().cast());
-            let (vr, vg, vb) = crate::simd_img::bilerp_rgba8_avx2(ld(&p[0]), ld(&p[1]), ld(&p[2]), ld(&p[3]), tx, _mm256_sub_ps(v_one, tx), ty, _mm256_sub_ps(v_one, ty));
-            Some([vr, vg, vb])
-        }
-    };
-    for v in 0..REC_H {
-        let (row, mut u) = (&mut dst[v * bw * 3..(v + 1) * bw * 3], 0usize);
-        while u + 8 <= wi {
-            let (u_vec, mut acc, mut ok) = (_mm256_add_ps(_mm256_set1_ps(u as f32), lanes07), [_mm256_setzero_ps(); 3], true);
-            'sub: for sy in 0..k {
-                let v_t = _mm256_set1_ps((v as f32 + (sy as f32 + 0.5) / k_f) / h_f);
-                for sx in 0..k {
-                    let s = _mm256_div_ps(_mm256_add_ps(u_vec, _mm256_set1_ps((sx as f32 + 0.5) / k_f)), v_wi);
-                    let (tx, ty, bx, by) = (lerp(v_tlx, v_dtx, s), lerp(v_tly, v_dty, s), lerp(v_blx, v_dbx, s), lerp(v_bly, v_dby, s));
-                    let (px, py) = (lerp(tx, _mm256_sub_ps(bx, tx), v_t), lerp(ty, _mm256_sub_ps(by, ty), v_t));
-                    if let Some(rgb) = sample8(px, py) { for c in 0..3 { acc[c] = _mm256_add_ps(acc[c], rgb[c]); } } else { ok = false; break 'sub; }
-                }
-            }
-            if ok {
-                let mut ch = [[0.0f32; 8]; 3];
-                for (dst_c, a) in ch.iter_mut().zip([acc[2], acc[1], acc[0]]) {
-                    let avg = if k == 1 { a } else { _mm256_div_ps(a, v_n) };
-                    unsafe { _mm256_storeu_ps(dst_c.as_mut_ptr(), _mm256_mul_ps(_mm256_sub_ps(_mm256_div_ps(avg, v_255), v_half), v_two)) };
-                }
-                for i in 0..8 { row[(u + i) * 3..(u + i) * 3 + 3].copy_from_slice(&[ch[0][i], ch[1][i], ch[2][i]]); }
-            } else { crop_line_scalar_row(img, strip, wi, k, v, u..u + 8, row); }
-            u += 8;
-        }
-        if u < wi { crop_line_scalar_row(img, strip, wi, k, v, u..wi, row); }
-    }
-}
-
 // ---------- Execution ----------
 
 impl NativeRecModel {
-    /// Run recognition for all lines on a page (LPT-ordered via ascending `order`, inter-line or
-    /// intra-line parallel, followed by one page-wide blocked CTC GEMM + conditional AVX2 softmax).
+    /// Run recognition for all planned lines on a page (LPT-ordered via reversed `plan.asc_order`,
+    /// inter-line or intra-line parallel, followed by one page-wide blocked CTC GEMM + online softmax).
     #[inline(never)]
-    pub fn recognize_page(&self, pool: &EnginePool, img: ImageRef<'_>, boxes: &[(Strip, f32)], widths: &[usize], line_bws: &[usize], order: &[usize], arena: &mut RecArena, cancel: &CancelToken) -> Result<RecognizedPage, OcrError> {
-        let (n_lines, nt, k) = (boxes.len(), pool.num_threads(), self.ctc.0.k);
-        assert_eq!(order.len(), n_lines);
+    pub fn recognize_page(&self, pool: &EnginePool, img: ImageRef<'_>, plan: &RecBatchPlan<'_>, arena: &mut RecArena, cancel: &CancelToken) -> Result<RecognizedPage, OcrError> {
+        let (n_lines, nt, k) = (plan.len(), pool.num_threads(), self.ctc.w.k);
         arena.ensure_scratch(nt);
         let too_large = || OcrError::InvalidImage("recognition page too large".into());
         let (mut offsets, mut total_t) = (Vec::with_capacity(n_lines + 1), 0usize);
-        for &bw in line_bws { offsets.push(total_t); total_t = total_t.checked_add(bw / 8).ok_or_else(too_large)?; }
+        for line in &plan.lines { offsets.push(total_t); total_t = total_t.checked_add(line.t_steps()).ok_or_else(too_large)?; }
         offsets.push(total_t);
         let hidden_len = total_t.checked_mul(k).filter(|&n| n <= isize::MAX as usize / size_of::<f32>()).ok_or_else(too_large)?;
         let mut is_line_start = vec![false; total_t];
         for &off in &offsets[..n_lines] { is_line_start[off] = true; }
         arena.hidden_page.ensure_len(hidden_len);
 
-        // `order` is ascending by width (and therefore `line_bws`); reversing schedules longest lines first.
+        // `plan.asc_order` is ascending by width (and therefore `padded_width`); reversing schedules longest lines first.
         if n_lines < nt {
-            for &li in order.iter().rev() {
+            for &li in plan.asc_order.iter().rev() {
                 cancel.check()?;
                 let out = &mut arena.hidden_page.as_mut_slice()[offsets[li] * k..offsets[li + 1] * k];
-                self.run_line(Some(pool), img, &boxes[li].0, widths[li], line_bws[li], out, &mut arena.line_bufs[0], &mut arena.scratch);
+                self.run_line(Some(pool), img, &plan.lines[li], out, &mut arena.line_bufs[0], &mut arena.scratch);
             }
         } else {
+            assert!(arena.line_bufs.len() >= nt && arena.scratch.len() >= nt);
             let (hidden_addr, lines, scratch) = (arena.hidden_page.as_mut_ptr() as usize, arena.line_bufs.as_mut_ptr() as usize, arena.scratch.as_mut_ptr() as usize);
             pool.par_for(n_lines, |tid, task_idx| {
                 if cancel.is_cancelled() { return; }
-                let li = order[n_lines - 1 - task_idx];
+                let li = plan.asc_order[n_lines - 1 - task_idx];
+                // SAFETY: `plan.asc_order` is a duplicate-free permutation of `0..n_lines`, so every
+                // `li` owns a disjoint slice of `hidden_page`, and `tid < nt` owns unique scratch slots.
                 unsafe {
                     let out = std::slice::from_raw_parts_mut((hidden_addr as *mut f32).add(offsets[li] * k), (offsets[li + 1] - offsets[li]) * k);
-                    self.run_line(None, img, &boxes[li].0, widths[li], line_bws[li], out, &mut *(lines as *mut LineBufs).add(tid), std::slice::from_mut(&mut *(scratch as *mut ThreadScratch).add(tid)));
+                    self.run_line(None, img, &plan.lines[li], out, &mut *(lines as *mut LineBufs).add(tid), std::slice::from_mut(&mut *(scratch as *mut ThreadScratch).add(tid)));
                 }
             });
         }
         cancel.check()?;
         let (mut classes, mut probs) = (vec![0u32; total_t], vec![0.0f32; total_t]);
-        ctc_argmax_cond_softmax(pool, arena.hidden_page.as_slice(), &self.ctc.0, self.ctc.1.as_slice(), total_t, &is_line_start, &mut classes, &mut probs, &mut arena.scratch, cancel);
+        ctc_argmax_cond_softmax(pool, arena.hidden_page.as_slice(), &self.ctc.w, self.ctc.bias.as_slice(), total_t, &is_line_start, &mut classes, &mut probs, &mut arena.scratch, cancel);
         cancel.check()?;
         Ok(RecognizedPage { classes, probs, offsets })
     }
 
     #[inline(never)]
-    fn run_line(&self, pool: Option<&EnginePool>, img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, out_hidden: &mut [f32], lb: &mut LineBufs, scratch: &mut [ThreadScratch]) {
-        let (mut h, mut w) = (REC_H / 4, bw / 4);
+    fn run_line(&self, pool: Option<&EnginePool>, img: ImageRef<'_>, line: &PlannedLine<'_>, out_hidden: &mut [f32], lb: &mut LineBufs, scratch: &mut [ThreadScratch]) {
+        let (wi, bw) = (line.width(), line.padded_width());
+        let mut hw = Hw::new(REC_H / 4, bw / 4);
         match &self.stem {
             RecStem::V6(stem) => {
-                lb.b.ensure_len(REC_H * bw * 3);
-                crop_line_nhwc(img, strip, wi, bw, lb.b.as_mut_slice());
-                lb.a.ensure_len(h * w * stem.conv4.w.n);
-                let (src, dst) = (lb.b.as_ptr() as usize, lb.a.as_mut_ptr() as usize);
-                par_or_single_with(pool, scratch, w.div_ceil(64), |sc, tile| {
+                crop_line_nhwc(img, line.strip, wi, bw, lb.b.acquire(REC_H * bw * 3));
+                let dst = lb.a.acquire(hw.area() * stem.conv4.w.n).as_mut_ptr() as usize;
+                let src = lb.b.as_slice();
+                par_or_single_with(pool, scratch, hw.w.div_ceil(64), |sc, tile| {
                     let x = tile * 64;
-                    unsafe { stem.run_tile(StemInput::F32(src as *const f32), REC_H, bw, 0..h, x..(x + 64).min(w), dst as *mut f32, sc) };
+                    unsafe { stem.run_tile(StemInput::F32 { data: src, hw: Hw::new(REC_H, bw) }, 0..hw.h, x..(x + 64).min(hw.w), dst as *mut f32, sc) };
                 });
             }
             RecStem::Tiny { conv0, conv1 } => {
                 // Crop into `lb.a` (same capacity as `conv1` output) so `lb.c` stays tiny for `TinyNeck`.
-                lb.a.ensure_len(REC_H * bw * 3);
-                crop_line_nhwc(img, strip, wi, bw, lb.a.as_mut_slice());
-                tiny_conv(pool, &lb.a, &mut lb.b, REC_H, bw, conv0, Activation::Gelu);
-                tiny_conv(pool, &lb.b, &mut lb.a, REC_H / 2, bw / 2, conv1, Activation::None);
+                crop_line_nhwc(img, line.strip, wi, bw, lb.a.acquire(REC_H * bw * 3));
+                tiny_conv(pool, &lb.a, &mut lb.b, Hw::new(REC_H, bw), conv0, Activation::Gelu);
+                tiny_conv(pool, &lb.b, &mut lb.a, Hw::new(REC_H / 2, bw / 2), conv1, Activation::None);
             }
         }
-        for blk in &self.blocks { (h, w) = blk.run_pingpong(pool, &mut lb.a, &mut lb.b, h, w, scratch); }
-        debug_assert_eq!(h, 3);
-        let (channels, tlen) = (self.blocks.last().unwrap().pw2_w.n, w / 2);
-        lb.b.ensure_len(tlen * channels);
-        avgpool_3x2_nhwc(lb.a.as_slice(), w, channels, lb.b.as_mut_slice());
+        for blk in &self.blocks { hw = blk.run_pingpong(pool, &mut lb.a, &mut lb.b, hw, scratch); }
+        debug_assert_eq!(hw.h, 3);
+        let (channels, tlen) = (self.blocks.last().unwrap().pw2_w.n, hw.w / 2);
+        avgpool_3x2_nhwc(lb.a.as_slice(), hw.w, channels, lb.b.acquire(tlen * channels));
         // Below 64 steps the barriers cost more than parallelizing attention saves.
         let neck_pool = pool.filter(|_| tlen >= 64);
         match &self.neck {
             RecNeck::SmallSvtr { shortcut, proj_in, local_dw, svtr, final_ln } => {
-                let dim = shortcut.0.n;
-                lb.a.ensure_len(tlen * dim); lb.c.ensure_len(tlen * dim);
-                shortcut.run(neck_pool, lb.b.as_slice(), lb.a.as_mut_slice(), tlen, Activation::Silu);
-                proj_in.run(neck_pool, lb.b.as_slice(), lb.c.as_mut_slice(), tlen, Activation::Silu);
-                lb.b.ensure_len(tlen * dim);
-                dw_conv_nhwc(None, lb.c.as_slice(), 1, tlen, local_dw, 1, 1, 0, 3, 1, tlen, lb.b.as_mut_slice(), Activation::Silu, None, scratch);
+                let dim = shortcut.w.n;
+                shortcut.run(neck_pool, lb.b.as_slice(), lb.a.acquire(tlen * dim), tlen, Activation::Silu);
+                proj_in.run(neck_pool, lb.b.as_slice(), lb.c.acquire(tlen * dim), tlen, Activation::Silu);
+                let local_geom = Conv2d::new(ConvAxis::new(1, 1, 0), ConvAxis::new(7, 1, 3));
+                dw_conv_nhwc(None, lb.c.as_slice(), Hw::new(1, tlen), local_dw, &local_geom, lb.b.acquire(tlen * dim), Activation::Silu, None, scratch);
                 add_inplace(lb.b.as_mut_slice(), lb.c.as_slice(), tlen * dim);
-                let mut qkv = std::mem::take(&mut scratch[0].buf_d);
                 for blk in svtr.iter() {
                     blk.ln1.run(lb.b.as_slice(), tlen, dim, lb.c.as_mut_slice());
-                    qkv.ensure_len(tlen * 3 * dim);
-                    blk.qkv.run(neck_pool, lb.c.as_slice(), qkv.as_mut_slice(), tlen, Activation::None);
-                    blk.attention(neck_pool, qkv.as_slice(), tlen, lb.c.as_mut_slice(), scratch);
+                    blk.qkv.run(neck_pool, lb.c.as_slice(), lb.qkv.acquire(tlen * 3 * dim), tlen, Activation::None);
+                    blk.attention(neck_pool, lb.qkv.as_slice(), tlen, lb.c.as_mut_slice(), scratch);
                     blk.proj.add(neck_pool, lb.c.as_slice(), lb.b.as_mut_slice(), tlen);
                     blk.ln2.run(lb.b.as_slice(), tlen, dim, lb.c.as_mut_slice());
-                    qkv.ensure_len(tlen * blk.ffn1.0.n);
-                    blk.ffn1.run(neck_pool, lb.c.as_slice(), qkv.as_mut_slice(), tlen, Activation::Silu);
-                    blk.ffn2.add(neck_pool, qkv.as_slice(), lb.b.as_mut_slice(), tlen);
+                    blk.ffn1.run(neck_pool, lb.c.as_slice(), lb.qkv.acquire(tlen * blk.ffn1.w.n), tlen, Activation::Silu);
+                    blk.ffn2.add(neck_pool, lb.qkv.as_slice(), lb.b.as_mut_slice(), tlen);
                 }
-                scratch[0].buf_d = qkv;
                 final_ln.run(lb.b.as_slice(), tlen, dim, out_hidden);
                 add_inplace(out_hidden, lb.a.as_slice(), tlen * dim);
             }
             RecNeck::TinyNeck { dw, dw_hs, pw, pw_hs, lin0 } => {
-                lb.a.ensure_len(tlen * dw.c); lb.c.ensure_len(tlen * dw.c);
-                dw_conv_nhwc(None, lb.b.as_slice(), 1, tlen, dw, 1, 1, 0, 2, 1, tlen, lb.a.as_mut_slice(), *dw_hs, None, scratch);
-                pw.run(None, lb.a.as_slice(), lb.c.as_mut_slice(), tlen, *pw_hs);
+                let neck_geom = Conv2d::new(ConvAxis::new(1, 1, 0), ConvAxis::new(5, 1, 2));
+                dw_conv_nhwc(None, lb.b.as_slice(), Hw::new(1, tlen), dw, &neck_geom, lb.a.acquire(tlen * dw.c), *dw_hs, None, scratch);
+                pw.run(None, lb.a.as_slice(), lb.c.acquire(tlen * dw.c), tlen, *pw_hs);
                 lin0.run(None, lb.c.as_slice(), out_hidden, tlen, Activation::None);
             }
         }
@@ -394,11 +405,13 @@ impl NativeRecModel {
 }
 
 #[inline(never)]
-fn tiny_conv(pool: Option<&EnginePool>, input: &AlignedBuf, out: &mut AlignedBuf, h: usize, w: usize, conv: &DenseConv, act: Activation) {
-    let (ic, oc, row) = (conv.w.k / 9, conv.w.n, w / 2 * conv.w.n);
-    out.ensure_len(h / 2 * row);
-    let (dst, epi) = (out.as_mut_ptr() as usize, conv.epi(act));
-    par_or_single(pool, h / 2, |_, y| unsafe { conv_dense_row(input.as_ptr(), h, 0, w, ic, &conv.w, 3, 3, 2, 2, 1, 1, y, w / 2, (dst as *mut f32).add(y * row), oc, epi); });
+fn tiny_conv(pool: Option<&EnginePool>, input: &AlignedBuf, out: &mut AlignedBuf, hw: Hw, conv: &DenseConv, act: Activation) {
+    let (ic, oc, row) = (conv.w.k / 9, conv.w.n, hw.w / 2 * conv.w.n);
+    let dst = out.acquire(hw.h / 2 * row).as_mut_ptr() as usize;
+    let (geom, epi) = (Conv2d::sym(3, 2, 1), conv.epi(act));
+    par_or_single(pool, hw.h / 2, |_, y| unsafe {
+        conv_dense_row(InGrid::new(input.as_ptr(), hw, ic), &conv.w, &geom, y, hw.w / 2, OutRow::new((dst as *mut f32).add(y * row), oc), epi);
+    });
 }
 
 #[inline(never)]
@@ -407,12 +420,11 @@ fn add_inplace(dst: &mut [f32], src: &[f32], len: usize) { for (d, &s) in dst[..
 impl SvtrBlock {
     #[inline(never)]
     fn attention(&self, pool: Option<&EnginePool>, qkv: &[f32], tlen: usize, out: &mut [f32], scratch: &mut [ThreadScratch]) {
-        let (c, head_dim) = (self.proj.0.n, self.proj.0.n / self.num_heads);
-        let (d_pad, dst, use_avx2) = (head_dim.div_ceil(8) * 8, out.as_mut_ptr() as usize, has_avx2_fma());
-        let need = 3 * tlen * d_pad + 4 * tlen;
+        let (c, head_dim) = (self.proj.w.n, self.proj.w.n / self.num_heads);
+        let (d_pad, dst, need) = (head_dim.div_ceil(8) * 8, out.as_mut_ptr() as usize, 3 * tlen * head_dim.div_ceil(8) * 8 + 4 * tlen);
         par_or_single_with(pool, scratch, self.num_heads, |sc, head| {
-            sc.buf_c.ensure_len(need);
-            unsafe { svtr_mha_head_from_qkv(qkv.as_ptr(), tlen, c, head, head_dim, d_pad, self.scale, sc.buf_c.as_mut_ptr(), dst as *mut f32, use_avx2) };
+            let buf = sc.buf_c.acquire(need).as_mut_ptr();
+            unsafe { svtr_mha_head_from_qkv(qkv.as_ptr(), tlen, c, head, head_dim, d_pad, self.scale, buf, dst as *mut f32) };
         });
     }
 }

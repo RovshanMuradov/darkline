@@ -3,7 +3,7 @@
 
 /// Single-cache-line (64 B) constant table for direct-in-`x` `[5/5]` rational minimax GELU (`< 9.4e-7` max error).
 #[repr(C, align(64))]
-pub(crate) struct GeluConsts {
+pub(super) struct GeluConsts {
     pub half: f32, pub abs_mask: u32, pub sat_x: f32, pub two: f32, // +0, +4, +8, +12
     pub p: [f32; 6], pub q: [f32; 6],                               // +16..+36, +40..+60
 }
@@ -13,14 +13,14 @@ const _: () = {
     assert!(std::mem::offset_of!(GeluConsts, sat_x) == 8 && std::mem::offset_of!(GeluConsts, two) == 12 && std::mem::offset_of!(GeluConsts, p) == 16 && std::mem::offset_of!(GeluConsts, q) == 40);
 };
 
-pub(crate) static GELU_CONSTS: GeluConsts = GeluConsts {
+pub(super) static GELU_CONSTS: GeluConsts = GeluConsts {
     half: 0.5, abs_mask: 0x7fff_ffff, sat_x: 6.010_407_4, two: 2.0, // sat_x = 4.25 * sqrt(2)
     p: [4.372_437_3e-8, 1.272_003_9e-5, 0.000_352_619_4, 0.009_444_083, 0.069_262_45, 0.797_884_6],
     q: [1.172_187_9e-6, 7.581_9e-5, 0.001_926_978_2, 0.029_083_88, 0.253_473_22, 1.0],
 };
 
 #[inline]
-pub(crate) fn gelu_scalar(x: f32) -> f32 {
+pub(super) fn gelu_scalar(x: f32) -> f32 {
     let (h, ax) = (0.5 * x, x.abs());
     let erf = if ax >= GELU_CONSTS.sat_x { 1.0 } else {
         let t = ax * ax;
@@ -31,22 +31,22 @@ pub(crate) fn gelu_scalar(x: f32) -> f32 {
     h.abs() * erf + h
 }
 
-#[inline] pub(crate) fn sigmoid_scalar(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
-#[inline] pub(crate) fn silu_scalar(x: f32) -> f32 { x * sigmoid_scalar(x) }
-#[inline] pub(crate) fn hardsigmoid_scalar(x: f32, alpha: f32, beta: f32) -> f32 { (x * alpha + beta).clamp(0.0, 1.0) }
-#[inline] pub(crate) fn hardswish_scalar(x: f32, alpha: f32, beta: f32) -> f32 { x * hardsigmoid_scalar(x, alpha, beta) }
+#[inline] pub(super) fn sigmoid_scalar(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+#[inline] pub(super) fn silu_scalar(x: f32) -> f32 { x * sigmoid_scalar(x) }
+#[inline] pub(super) fn hardsigmoid_scalar(x: f32, alpha: f32, beta: f32) -> f32 { (x * alpha + beta).clamp(0.0, 1.0) }
+#[inline] pub(super) fn hardswish_scalar(x: f32, alpha: f32, beta: f32) -> f32 { x * hardsigmoid_scalar(x, alpha, beta) }
 
 /// In-place softmax over a contiguous slice (AVX2+FMA fast path + scalar fallback).
 #[inline(never)]
-pub(crate) fn softmax_inplace(x: &mut [f32]) {
+pub(super) fn softmax_inplace(x: &mut [f32]) {
     if x.is_empty() { return; }
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { unsafe { avx2::softmax_inplace_avx2(x) }; return; }
+    if super::gemm::has_avx2_fma() { unsafe { avx2::softmax_inplace_avx2(x) }; return; }
     softmax_inplace_scalar(x);
 }
 
 #[inline(never)]
-pub(crate) fn softmax_inplace_scalar(x: &mut [f32]) {
+pub(super) fn softmax_inplace_scalar(x: &mut [f32]) {
     let (m, mut sum) = (x.iter().copied().fold(f32::NEG_INFINITY, f32::max), 0.0f32);
     for v in x.iter_mut() { *v = (*v - m).exp(); sum += *v; }
     let inv = 1.0 / sum;
@@ -187,4 +187,4 @@ mod avx2 {
     define_hreduce256!(hmax256_ps, _mm_max_ps, _mm_max_ss);
 }
 
-#[cfg(target_arch = "x86_64")] pub(crate) use avx2::*;
+#[cfg(target_arch = "x86_64")] pub(super) use avx2::*;

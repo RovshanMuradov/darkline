@@ -1,4 +1,12 @@
-use crate::OcrError;
+#[cfg(feature = "paddle")]
+use std::num::NonZeroUsize;
+#[cfg(feature = "paddle")]
+use std::ops::Range;
+
+#[cfg(feature = "paddle")]
+use crate::simd_img::BilerpAxis;
+use crate::simd_img::{self, MARKS_BLOCK};
+use crate::{OcrError, WorkPool};
 
 /// A borrowed RGBA8 image (straight alpha; transparent pixels count as white).
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +25,20 @@ pub struct PixelRect {
     pub width: u32,
     pub height: u32,
 }
+
+/// ImageNet BGR normalization table `(v / 255.0 - MEAN[c]) / STD[c]` shared by detector and orientation.
+#[cfg(feature = "paddle")]
+pub(crate) const IMAGENET_BGR_LUT: [[f32; 256]; 3] = {
+    const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+    const STD: [f32; 3] = [0.229, 0.224, 0.225];
+    let (mut lut, mut c) = ([[0.0f32; 256]; 3], 0);
+    while c < 3 {
+        let mut v = 0;
+        while v < 256 { lut[c][v] = (v as f32 / 255.0 - MEAN[c]) / STD[c]; v += 1; }
+        c += 1;
+    }
+    lut
+};
 
 // For box sums a <= 255*n and 1 <= n <= 32, (a * ceil(2^32 / n)) >> 32 equals floor(a / n).
 #[cfg(feature = "paddle")]
@@ -41,27 +63,6 @@ fn up_coord(o: usize, scale: f32, lim: u32) -> (u32, u32, f32) {
     (a, (a + 1).min(lim - 1), f - a as f32)
 }
 
-/// Precomputed horizontal sampling plan for zero-`rgb` direct-resize stem execution.
-#[cfg(feature = "paddle")]
-pub(crate) enum ResizePlan {
-    Down { sy: f32, x_bounds: Vec<(usize, usize)> },
-    Up { sy: f32, x0: Vec<u32>, x1: Vec<u32>, tx: Vec<f32> },
-}
-
-#[cfg(feature = "paddle")]
-impl ResizePlan {
-    pub(crate) fn new(src_w: u32, src_h: u32, dst_w: usize, dst_h: usize) -> Self {
-        let (sx, sy) = (src_w as f32 / dst_w as f32, src_h as f32 / dst_h as f32);
-        if sx > 1.0 || sy > 1.0 {
-            ResizePlan::Down { sy, x_bounds: (0..dst_w).map(|ox| box_span(ox, sx, src_w)).collect() }
-        } else {
-            let (mut x0, mut x1, mut tx) = (Vec::with_capacity(dst_w), Vec::with_capacity(dst_w), Vec::with_capacity(dst_w));
-            for ox in 0..dst_w { let (a, b, t) = up_coord(ox, sx, src_w); x0.push(a); x1.push(b); tx.push(t); }
-            ResizePlan::Up { sy, x0, x1, tx }
-        }
-    }
-}
-
 #[cfg(feature = "paddle")]
 #[inline]
 fn div_box(a: [u32; 3], n: usize) -> [usize; 3] {
@@ -69,25 +70,135 @@ fn div_box(a: [u32; 3], n: usize) -> [usize; 3] {
     else { let nu = n as u32; a.map(|v| ((v / nu) as u8) as usize) }
 }
 
-// Function-pointer dispatch avoids emitting `FnOnce::call_once` vtable shims for `&dyn Fn`.
-#[inline(never)]
-fn par_ranges_raw(enable: bool, total: usize, min_chunk: usize, align: usize, func: fn(*const (), usize, usize), data: *const ()) {
-    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-    if enable && let Some(pool) = crate::native::pool::active_pool() && pool.num_threads() > 1 {
-        let mut chunk = total.div_ceil(pool.num_threads() * 2).max(min_chunk);
-        if align > 1 { chunk = chunk.div_ceil(align) * align; }
-        let data_addr = data as usize;
-        pool.try_par_for(total.div_ceil(chunk), |_tid, ci| func(data_addr as *const (), ci * chunk, ((ci + 1) * chunk).min(total)));
-        return;
-    }
-    let _ = (enable, min_chunk, align);
-    func(data, 0, total);
+#[cfg(feature = "paddle")]
+enum ResizeKind {
+    Down { sy: f32, x_bounds: Vec<(usize, usize)> },
+    Up { sy: f32, x_axis: BilerpAxis },
 }
 
+/// Prevalidated image-bound horizontal sampling plan for zero-`rgb` direct-resize stem execution.
+#[cfg(feature = "paddle")]
+pub(crate) struct ResizePlan<'a> {
+    img: ImageRef<'a>,
+    dst_w: usize,
+    dst_h: usize,
+    kind: ResizeKind,
+}
+
+#[cfg(feature = "paddle")]
+impl<'a> ResizePlan<'a> {
+    pub fn new(img: ImageRef<'a>, dst_w: NonZeroUsize, dst_h: NonZeroUsize) -> Self {
+        let (dst_w, dst_h) = (dst_w.get(), dst_h.get());
+        let (sx, sy) = (img.width as f32 / dst_w as f32, img.height as f32 / dst_h as f32);
+        let kind = if sx > 1.0 || sy > 1.0 {
+            ResizeKind::Down { sy, x_bounds: (0..dst_w).map(|ox| box_span(ox, sx, img.width)).collect() }
+        } else {
+            ResizeKind::Up { sy, x_axis: BilerpAxis::new(img.width, dst_w, sx) }
+        };
+        Self { img, dst_w, dst_h, kind }
+    }
+
+    #[inline] pub fn dst_w(&self) -> usize { self.dst_w }
+    #[inline] pub fn dst_h(&self) -> usize { self.dst_h }
+
+    #[cold] #[inline(never)]
+    fn write_rgb_row_slow(&self, oy: usize, x_range: Range<usize>, dst: &mut [[u8; 3]]) {
+        match &self.kind {
+            ResizeKind::Down { sy, x_bounds } => {
+                let (y0u, y1u) = box_span(oy, *sy, self.img.height);
+                for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[x_range]) {
+                    let mut a = [0u32; 3];
+                    for y in y0u..y1u {
+                        for x in bx0..bx1 { let p = self.img.rgb(x as u32, y as u32); for c in 0..3 { a[c] += p[c] as u32; } }
+                    }
+                    *out = div_box(a, (bx1 - bx0) * (y1u - y0u)).map(|v| v as u8);
+                }
+            }
+            ResizeKind::Up { sy, x_axis } => {
+                let (y0, y1, ty) = up_coord(oy, *sy, self.img.height);
+                let omt_y = 1.0 - ty;
+                for (out, ox) in dst.iter_mut().zip(x_range) {
+                    let (ax0, ax1, txv) = x_axis.tap(ox);
+                    let omt_x = 1.0 - txv;
+                    let (p00, p10, p01, p11) = (self.img.rgb(ax0, y0), self.img.rgb(ax1, y0), self.img.rgb(ax0, y1), self.img.rgb(ax1, y1));
+                    *out = std::array::from_fn(|c| ((p00[c] as f32 * omt_x + p10[c] as f32 * txv) * omt_y + (p01[c] as f32 * omt_x + p11[c] as f32 * txv) * ty) as u8);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn box_avg(rsum: &[[u32; 4]], bx0: usize, bx1: usize, sx0: usize, dy: usize) -> [usize; 3] {
+        let mut a = [0u32; 3];
+        for px in &rsum[bx0 - sx0..bx1 - sx0] { for c in 0..3 { a[c] += px[c]; } }
+        div_box(a, (bx1 - bx0) * dy)
+    }
+
+    fn down_opaque_row<'s>(&self, oy: usize, x_range: Range<usize>, row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
+        let ResizeKind::Down { sy, x_bounds } = &self.kind else { return None };
+        let (y0u, y1u) = box_span(oy, *sy, self.img.height);
+        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[x_range.start].0, x_bounds[x_range.end - 1].1);
+        let span = sx1 - sx0;
+        if dy > 8 { return None; }
+        let mut rows = [&[][..]; 8];
+        for (ri, y) in (y0u..y1u).enumerate() { let b = y * self.img.stride + sx0 * 4; rows[ri] = &self.img.data[b..b + span * 4]; }
+        row_sum.resize(span, [0; 4]);
+        simd_img::accumulate_rgba_rows_if_opaque(&rows[..dy], span, &mut row_sum[..span]).then_some((sx0, dy, &row_sum[..span]))
+    }
+
+    /// Resized & ImageNet-BGR-LUT-normalized NHWC row slice `x_range` of row `oy`
+    /// directly from the bound `ImageRef` (bit-exact `as u8` before LUT; zero intermediate `rgb` buffer).
+    #[inline(never)]
+    pub fn emit_bgr_nhwc_row_range(&self, oy: usize, x_range: Range<usize>, out_bgr: &mut [f32], row_sum_scratch: &mut Vec<[u32; 4]>) {
+        if x_range.is_empty() { return; }
+        let lut = &IMAGENET_BGR_LUT;
+        match &self.kind {
+            ResizeKind::Down { x_bounds, .. } => {
+                if let Some((sx0, dy, rsum)) = self.down_opaque_row(oy, x_range.clone(), row_sum_scratch) {
+                    for (dst, &(bx0, bx1)) in out_bgr[..x_range.len() * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[x_range]) {
+                        let [r, g, b] = Self::box_avg(rsum, bx0, bx1, sx0, dy);
+                        *dst = [lut[0][b], lut[1][g], lut[2][r]];
+                    }
+                    return;
+                }
+            }
+            ResizeKind::Up { sy, x_axis } => {
+                let (y0, y1, ty) = up_coord(oy, *sy, self.img.height);
+                if simd_img::resize_up_rgba_to_bgr_if_opaque(
+                    self.img.row(y0), self.img.row(y1), x_axis, x_range.clone(), ty, lut, out_bgr,
+                ) { return; }
+            }
+        }
+        let (mut tmp, mut cx) = ([[0u8; 3]; 256], x_range.start);
+        while cx < x_range.end {
+            let len = (x_range.end - cx).min(tmp.len());
+            self.write_rgb_row_slow(oy, cx..cx + len, &mut tmp[..len]);
+            let base = (cx - x_range.start) * 3;
+            for (dst, &[r, g, b]) in out_bgr[base..base + len * 3].as_chunks_mut::<3>().0.iter_mut().zip(&tmp[..len]) {
+                *dst = [lut[0][b as usize], lut[1][g as usize], lut[2][r as usize]];
+            }
+            cx += len;
+        }
+    }
+}
+
+/// 8-connected DFS flood-fill from `start` over a `w x h` nonzero mask, clearing visited pixels.
 #[inline]
-fn par_ranges<F: Fn(usize, usize) + Sync>(enable: bool, total: usize, min_chunk: usize, align: usize, f: F) {
-    fn call<F: Fn(usize, usize) + Sync>(d: *const (), a: usize, b: usize) { unsafe { (&*(d as *const F))(a, b) }; }
-    par_ranges_raw(enable, total, min_chunk, align, call::<F>, std::ptr::from_ref(&f).cast());
+pub(crate) fn flood_component_8(mask: &mut [u8], w: usize, h: usize, start: usize, stack: &mut Vec<(u32, u32)>, mut visit: impl FnMut(usize, usize, usize)) {
+    assert_eq!(mask.len(), w * h);
+    mask[start] = 0;
+    stack.clear();
+    stack.push(((start % w) as u32, (start / w) as u32));
+    while let Some((xu, yu)) = stack.pop() {
+        let (x, y) = (xu as usize, yu as usize);
+        visit(x, y, y * w + x);
+        let (nx0, nx1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for (dx, m) in mask[ny * w + nx0..=ny * w + nx1].iter_mut().enumerate() {
+                if *m != 0 { *m = 0; stack.push(((nx0 + dx) as u32, ny as u32)); }
+            }
+        }
+    }
 }
 
 fn rgba_row_bytes(width: u32) -> Result<usize, OcrError> {
@@ -114,19 +225,11 @@ impl<'a> ImageRef<'a> {
         Ok(ImageRef { data, width, height, stride })
     }
 
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-    pub fn stride(&self) -> usize {
-        self.stride
-    }
+    pub fn width(&self) -> u32 { self.width }
+    pub fn height(&self) -> u32 { self.height }
+    pub fn stride(&self) -> usize { self.stride }
     /// Raw bytes, starting at the first pixel. Rows are `stride` apart.
-    pub fn data(&self) -> &'a [u8] {
-        self.data
-    }
+    pub fn data(&self) -> &'a [u8] { self.data }
 
     #[inline]
     pub fn row(&self, y: u32) -> &'a [u8] {
@@ -184,51 +287,10 @@ impl<'a> ImageRef<'a> {
         out
     }
 
+    /// Build an image-bound resize plan targeting `dst_w x dst_h`.
     #[cfg(feature = "paddle")]
-    #[cold] #[inline(never)]
-    fn resize_row_slow(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, dst: &mut [[u8; 3]]) {
-        match plan {
-            ResizePlan::Down { sy, x_bounds } => {
-                let (y0u, y1u) = box_span(oy, *sy, self.height);
-                for (out, &(bx0, bx1)) in dst.iter_mut().zip(&x_bounds[x0_out..x1_out]) {
-                    let mut a = [0u32; 3];
-                    for y in y0u..y1u {
-                        for x in bx0..bx1 { let p = self.rgb(x as u32, y as u32); for c in 0..3 { a[c] += p[c] as u32; } }
-                    }
-                    *out = div_box(a, (bx1 - bx0) * (y1u - y0u)).map(|v| v as u8);
-                }
-            }
-            ResizePlan::Up { sy, x0, x1, tx } => {
-                let (y0, y1, ty) = up_coord(oy, *sy, self.height);
-                let omt_y = 1.0 - ty;
-                for (out, ox) in dst.iter_mut().zip(x0_out..x1_out) {
-                    let (txv, omt_x) = (tx[ox], 1.0 - tx[ox]);
-                    let (p00, p10, p01, p11) = (self.rgb(x0[ox], y0), self.rgb(x1[ox], y0), self.rgb(x0[ox], y1), self.rgb(x1[ox], y1));
-                    *out = std::array::from_fn(|c| ((p00[c] as f32 * omt_x + p10[c] as f32 * txv) * omt_y + (p01[c] as f32 * omt_x + p11[c] as f32 * txv) * ty) as u8);
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "paddle")]
-    #[inline]
-    fn box_avg(rsum: &[[u32; 4]], bx0: usize, bx1: usize, sx0: usize, dy: usize) -> [usize; 3] {
-        let mut a = [0u32; 3];
-        for px in &rsum[bx0 - sx0..bx1 - sx0] { for c in 0..3 { a[c] += px[c]; } }
-        div_box(a, (bx1 - bx0) * dy)
-    }
-
-    #[cfg(feature = "paddle")]
-    fn down_opaque_row<'s>(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, row_sum: &'s mut Vec<[u32; 4]>) -> Option<(usize, usize, &'s [[u32; 4]])> {
-        let ResizePlan::Down { sy, x_bounds } = plan else { return None };
-        let (y0u, y1u) = box_span(oy, *sy, self.height);
-        let (dy, sx0, sx1) = (y1u - y0u, x_bounds[x0_out].0, x_bounds[x1_out - 1].1);
-        let span = sx1 - sx0;
-        if dy > 8 { return None; }
-        let mut rows = [&[][..]; 8];
-        for (ri, y) in (y0u..y1u).enumerate() { let b = y * self.stride + sx0 * 4; rows[ri] = &self.data[b..b + span * 4]; }
-        row_sum.resize(span, [0; 4]);
-        crate::simd_img::accumulate_rgba_rows_if_opaque(&rows[..dy], span, &mut row_sum[..span]).then_some((sx0, dy, &row_sum[..span]))
+    pub(crate) fn resize_plan(&self, dst_w: NonZeroUsize, dst_h: NonZeroUsize) -> ResizePlan<'a> {
+        ResizePlan::new(*self, dst_w, dst_h)
     }
 
     /// Resize to `w` x `h` RGB (area average when shrinking, bilinear when growing).
@@ -237,52 +299,17 @@ impl<'a> ImageRef<'a> {
     pub(crate) fn resize_rgb(&self, w: u32, h: u32) -> Vec<[u8; 3]> {
         let (nw, nh) = (w as usize, h as usize);
         let mut out = vec![[0u8; 3]; nw.checked_mul(nh).expect("resize dimensions overflow")];
-        if !out.is_empty() {
-            let (plan, mut row_sum) = (ResizePlan::new(self.width, self.height, nw, nh), Vec::new());
+        if let (Some(dw), Some(dh)) = (NonZeroUsize::new(nw), NonZeroUsize::new(nh)) {
+            let (plan, mut row_sum) = (self.resize_plan(dw, dh), Vec::new());
             for (oy, row) in out.chunks_exact_mut(nw).enumerate() {
-                if let (ResizePlan::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&plan, self.down_opaque_row(&plan, oy, 0, nw, &mut row_sum)) {
-                    for (dst, &(bx0, bx1)) in row.iter_mut().zip(x_bounds) { *dst = Self::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8); }
+                if let (ResizeKind::Down { x_bounds, .. }, Some((sx0, dy, rsum))) = (&plan.kind, plan.down_opaque_row(oy, 0..nw, &mut row_sum)) {
+                    for (dst, &(bx0, bx1)) in row.iter_mut().zip(x_bounds) { *dst = ResizePlan::box_avg(rsum, bx0, bx1, sx0, dy).map(|v| v as u8); }
                 } else {
-                    self.resize_row_slow(&plan, oy, 0, nw, row);
+                    plan.write_rgb_row_slow(oy, 0..nw, row);
                 }
             }
         }
         out
-    }
-
-    /// Resized & ImageNet-BGR-LUT-normalized NHWC row slice `x0_out..x1_out` of row `oy`
-    /// directly from `ImageRef` (bit-exact `as u8` before LUT; zero intermediate `rgb` buffer).
-    #[cfg(feature = "paddle")]
-    #[inline(never)] #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resize_bgr_nhwc_row_range(&self, plan: &ResizePlan, oy: usize, x0_out: usize, x1_out: usize, lut: &[[f32; 256]; 3], out_bgr: &mut [f32], row_sum_scratch: &mut Vec<[u32; 4]>) {
-        if x0_out >= x1_out { return; }
-        match plan {
-            ResizePlan::Down { x_bounds, .. } => {
-                if let Some((sx0, dy, rsum)) = self.down_opaque_row(plan, oy, x0_out, x1_out, row_sum_scratch) {
-                    for (dst, &(bx0, bx1)) in out_bgr[..(x1_out - x0_out) * 3].as_chunks_mut::<3>().0.iter_mut().zip(&x_bounds[x0_out..x1_out]) {
-                        let [r, g, b] = Self::box_avg(rsum, bx0, bx1, sx0, dy);
-                        *dst = [lut[0][b], lut[1][g], lut[2][r]];
-                    }
-                    return;
-                }
-            }
-            ResizePlan::Up { sy, x0, x1, tx } => {
-                let (y0, y1, ty) = up_coord(oy, *sy, self.height);
-                if crate::simd_img::resize_up_rgba_to_bgr_if_opaque(
-                    self.row(y0), self.row(y1), &x0[x0_out..x1_out], &x1[x0_out..x1_out], &tx[x0_out..x1_out], ty, lut, out_bgr,
-                ) { return; }
-            }
-        }
-        let (mut tmp, mut cx) = ([[0u8; 3]; 256], x0_out);
-        while cx < x1_out {
-            let len = (x1_out - cx).min(tmp.len());
-            self.resize_row_slow(plan, oy, cx, cx + len, &mut tmp[..len]);
-            let base = (cx - x0_out) * 3;
-            for (dst, &[r, g, b]) in out_bgr[base..base + len * 3].as_chunks_mut::<3>().0.iter_mut().zip(&tmp[..len]) {
-                *dst = [lut[0][b as usize], lut[1][g as usize], lut[2][r as usize]];
-            }
-            cx += len;
-        }
     }
 
     pub fn to_owned(&self) -> OwnedImage {
@@ -295,12 +322,16 @@ impl<'a> ImageRef<'a> {
 
     /// 8-bit luminance (bit-exact AVX2 fast path + portable scalar fallback).
     pub fn to_gray(&self) -> GrayImage {
+        self.to_gray_in(WorkPool::NONE)
+    }
+
+    pub(crate) fn to_gray_in(self, pool: WorkPool<'_>) -> GrayImage {
         let (w, h) = (self.width as usize, self.height as usize);
         let mut data = vec![0u8; w * h];
         let dst_addr = data.as_mut_ptr() as usize;
-        par_ranges(w * h >= 262_144, h, 32, 1, |y0, y1| {
+        pool.try_par_ranges(w * h >= 262_144, h, 32, 1, |y0, y1| {
             for y in y0..y1 {
-                rgba_to_gray_row(self.row(y as u32), unsafe { std::slice::from_raw_parts_mut((dst_addr as *mut u8).add(y * w), w) });
+                simd_img::rgba_to_gray_row(self.row(y as u32), unsafe { std::slice::from_raw_parts_mut((dst_addr as *mut u8).add(y * w), w) });
             }
         });
         GrayImage { width: self.width, height: self.height, data }
@@ -377,7 +408,11 @@ impl GrayImage {
     ///
     /// px_per_mm: the image's resolution (a guess on the low side is safe).
     pub fn is_blank(&self, px_per_mm: f32) -> bool {
-        match self.marks_inner(px_per_mm, true) {
+        self.is_blank_in(px_per_mm, WorkPool::NONE)
+    }
+
+    pub(crate) fn is_blank_in(&self, px_per_mm: f32, pool: WorkPool<'_>) -> bool {
+        match self.marks_inner(px_per_mm, true, pool) {
             Some(m) => !m.could_be_text(),
             None => false,
         }
@@ -385,10 +420,10 @@ impl GrayImage {
 
     /// Everything that stands out from the paper, at half resolution.
     pub fn marks(&self, px_per_mm: f32) -> Option<Marks> {
-        self.marks_inner(px_per_mm, false)
+        self.marks_inner(px_per_mm, false, WorkPool::NONE)
     }
 
-    fn marks_inner(&self, px_per_mm: f32, early_exit: bool) -> Option<Marks> {
+    fn marks_inner(&self, px_per_mm: f32, early_exit: bool, pool: WorkPool<'_>) -> Option<Marks> {
         let (w, h) = (self.width as usize, self.height as usize);
         if w < 64 || h < 64 || !self.valid_dimensions() || px_per_mm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return None;
@@ -396,22 +431,21 @@ impl GrayImage {
         // Halve the resolution (2x2 mean) fused per 16-row strip with 16x16 local background mean
         // so `half` stays hot in L1d/L2 while computing `bg` (100% bit-exact).
         let (hw, hh) = (w / 2, h / 2);
-        const B: usize = 16;
-        let (bw, bh) = (hw.div_ceil(B), hh.div_ceil(B));
+        let (bw, bh) = (hw.div_ceil(MARKS_BLOCK), hh.div_ceil(MARKS_BLOCK));
         let total = hw * hh;
         let mut half = vec![0u8; total];
         let mut bg = vec![0f32; bw * bh];
         let can_par = total >= 131_072;
         let (half_addr, bg_addr) = (half.as_mut_ptr() as usize, bg.as_mut_ptr() as usize);
-        par_ranges(can_par, bh, 2, 1, |by0, by1| {
+        pool.try_par_ranges(can_par, bh, 2, 1, |by0, by1| {
             for by in by0..by1 {
-                let (y0, y1) = (by * B, ((by + 1) * B).min(hh));
+                let (y0, y1) = (by * MARKS_BLOCK, ((by + 1) * MARKS_BLOCK).min(hh));
                 for y in y0..y1 {
                     let dst = unsafe { std::slice::from_raw_parts_mut((half_addr as *mut u8).add(y * hw), hw) };
-                    downsample2x2_row(&self.data[2 * y * w..2 * y * w + 2 * hw], &self.data[(2 * y + 1) * w..(2 * y + 1) * w + 2 * hw], dst);
+                    simd_img::downsample2x2_row(&self.data[2 * y * w..2 * y * w + 2 * hw], &self.data[(2 * y + 1) * w..(2 * y + 1) * w + 2 * hw], dst);
                 }
                 for bx in 0..bw {
-                    let ((x0, x1), mut s) = ((bx * B, ((bx + 1) * B).min(hw)), 0u32);
+                    let ((x0, x1), mut s) = ((bx * MARKS_BLOCK, ((bx + 1) * MARKS_BLOCK).min(hw)), 0u32);
                     for y in y0..y1 { s += unsafe { std::slice::from_raw_parts((half_addr as *const u8).add(y * hw + x0), x1 - x0) }.iter().map(|&v| v as u32).sum::<u32>(); }
                     unsafe { *(bg_addr as *mut f32).add(by * bw + bx) = s as f32 / ((x1 - x0) * (y1 - y0)) as f32 };
                 }
@@ -420,12 +454,12 @@ impl GrayImage {
 
         let mut diff = vec![0f32; total];
         let diff_addr = diff.as_mut_ptr() as usize;
-        par_ranges(can_par, hh, 16, 1, |ry0, ry1| {
+        pool.try_par_ranges(can_par, hh, 16, 1, |ry0, ry1| {
             for y in ry0..ry1 {
-                let fy = ((y as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
+                let fy = ((y as f32 + 0.5) / MARKS_BLOCK as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
                 let (y0, y1) = ((fy as usize).min(bh - 1), ((fy as usize).min(bh - 1) + 1).min(bh - 1));
                 let drow = unsafe { std::slice::from_raw_parts_mut((diff_addr as *mut f32).add(y * hw), hw) };
-                crate::simd_img::marks_diff_row(&half[y * hw..(y + 1) * hw], &bg[y0 * bw..(y0 + 1) * bw], &bg[y1 * bw..(y1 + 1) * bw], fy - y0 as f32, drow);
+                simd_img::marks_diff_row(&half[y * hw..(y + 1) * hw], &bg[y0 * bw..(y0 + 1) * bw], &bg[y1 * bw..(y1 + 1) * bw], fy - y0 as f32, drow);
             }
         });
         // Noise: median absolute deviation from the background, as a sigma.
@@ -437,8 +471,8 @@ impl GrayImage {
         let thr = (4.0 * sigma).max(6.0);
         let mut ink = vec![0u8; total];
         let ink_addr = ink.as_mut_ptr() as usize;
-        par_ranges(can_par, total, 16_384, 16, |start, end| {
-            crate::simd_img::gt_mask_f32::<true, true>(&diff[start..end], thr, unsafe { std::slice::from_raw_parts_mut((ink_addr as *mut u8).add(start), end - start) });
+        pool.try_par_ranges(can_par, total, 16_384, 16, |start, end| {
+            simd_img::abs_gt_mask_f32(&diff[start..end], thr, unsafe { std::slice::from_raw_parts_mut((ink_addr as *mut u8).add(start), end - start) });
         });
         let mm = px_per_mm / 2.0; // half-resolution pixels per mm
         let mut marks = Vec::new();
@@ -447,7 +481,7 @@ impl GrayImage {
         let mut inner_count = 0usize;
         let mut idx = 0usize;
         while idx < total {
-            idx = crate::simd_img::find_next_nonzero_u8(&ink, idx);
+            idx = simd_img::find_next_nonzero_u8(&ink, idx);
             if idx >= total {
                 break;
             }
@@ -455,7 +489,7 @@ impl GrayImage {
             idx += 1;
             let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
             let (mut n, mut peak) = (0usize, 0f32);
-            crate::simd_img::flood_component_8(&mut ink, hw, hh, start, &mut stack, |x, y, i| {
+            flood_component_8(&mut ink, hw, hh, start, &mut stack, |x, y, i| {
                 n += 1;
                 peak = peak.max(diff[i].abs());
                 x0 = x0.min(x);
@@ -583,71 +617,4 @@ impl GrayImage {
         let bot = self.get(x0, y1) as f32 * (1.0 - tx) + self.get(x1, y1) as f32 * tx;
         top * (1.0 - ty) + bot * ty
     }
-}
-
-// ---------- Bit-exact scalar + AVX2 image kernels ----------
-
-#[inline]
-fn rgba_to_gray_row(src: &[u8], dst: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") { unsafe { rgba_to_gray_row_avx2(src, dst) }; return; }
-    rgba_to_gray_row_scalar(src, dst);
-}
-
-#[inline(never)]
-pub(crate) fn rgba_to_gray_row_scalar(src: &[u8], dst: &mut [u8]) {
-    for (x, out) in dst.iter_mut().enumerate() {
-        let (r, g, b, a) = (src[x * 4] as u32, src[x * 4 + 1] as u32, src[x * 4 + 2] as u32, src[x * 4 + 3] as u32);
-        let (r, g, b) = if a == 255 { (r, g, b) } else { let inv = 255 * (255 - a); ((r * a + inv) / 255, (g * a + inv) / 255, (b * a + inv) / 255) };
-        *out = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(never)] #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn rgba_to_gray_row_avx2(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let (w, sp, dp, mut x) = (dst.len(), src.as_ptr(), dst.as_mut_ptr(), 0usize);
-    let (mask_ff, alpha_mask) = (_mm256_set1_epi32(0xff), _mm256_set1_epi32(0xff00_0000u32 as i32));
-    let (c77, c150, c29) = (_mm256_set1_epi32(77), _mm256_set1_epi32(150), _mm256_set1_epi32(29));
-    while x + 8 <= w {
-        let px = unsafe { _mm256_loadu_si256(sp.add(x * 4) as *const __m256i) };
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_and_si256(px, alpha_mask), alpha_mask)) == -1 {
-            let (r, g, b) = (_mm256_and_si256(px, mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff));
-            let y = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(r, c77), _mm256_mullo_epi32(g, c150)), _mm256_mullo_epi32(b, c29));
-            unsafe { crate::simd_img::store_u32x8_as_u8x8(_mm256_srli_epi32(y, 8), dp.add(x)) };
-        } else { rgba_to_gray_row_scalar(&src[x * 4..(x + 8) * 4], &mut dst[x..x + 8]); }
-        x += 8;
-    }
-    if x < w { rgba_to_gray_row_scalar(&src[x * 4..w * 4], &mut dst[x..w]); }
-}
-
-#[inline]
-fn downsample2x2_row(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") { unsafe { downsample2x2_row_avx2(r0, r1, dst) }; return; }
-    downsample2x2_row_scalar(r0, r1, dst);
-}
-
-#[inline(never)]
-pub(crate) fn downsample2x2_row_scalar(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
-    for (x, out) in dst.iter_mut().enumerate() {
-        *out = ((r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32) >> 2) as u8;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(never)] #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn downsample2x2_row_avx2(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let (hw, p0, p1, dp, ones, mut x) = (dst.len(), r0.as_ptr(), r1.as_ptr(), dst.as_mut_ptr(), _mm256_set1_epi8(1), 0usize);
-    while x + 16 <= hw {
-        let s0 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p0.add(2 * x) as *const __m256i) }, ones);
-        let s1 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p1.add(2 * x) as *const __m256i) }, ones);
-        let avg = _mm256_srli_epi16(_mm256_add_epi16(s0, s1), 2);
-        let ordered = _mm256_permute4x64_epi64(_mm256_packus_epi16(avg, avg), 0xD8);
-        unsafe { _mm_storeu_si128(dp.add(x) as *mut __m128i, _mm256_castsi256_si128(ordered)) };
-        x += 16;
-    }
-    if x < hw { downsample2x2_row_scalar(&r0[2 * x..2 * hw], &r1[2 * x..2 * hw], &mut dst[x..hw]); }
 }

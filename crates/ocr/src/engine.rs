@@ -48,4 +48,11 @@ pub trait Engine: Send + Sync {
 
     /// Recognise text in `image`. Check `cancel` between steps.
     fn recognize(&self, image: ImageRef<'_>, options: &OcrOptions, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError>;
+
+    /// Internal downcast hook so the front-end can reuse an engine's already-active worker pool
+    /// without ambient thread-local state or eager thread creation.
+    #[doc(hidden)]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }

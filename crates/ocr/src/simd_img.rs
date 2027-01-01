@@ -1,6 +1,27 @@
 //! Bit-exact SIMD preprocessing and postprocessing kernels with portable scalar oracles.
 //! Every kernel keeps its exact scalar oracle intact as both fallback and `checkasm` ground truth.
-#![allow(clippy::too_many_arguments)]
+
+#[cfg(feature = "paddle")]
+use std::ops::Range;
+
+use crate::image::GrayImage;
+use crate::types::Quad;
+#[cfg(feature = "paddle")]
+use crate::{geom::Strip, ImageRef};
+
+/// Block size shared between `GrayImage::marks` background grid and `marks_diff_row`.
+pub(crate) const MARKS_BLOCK: usize = 16;
+const _: () = assert!(MARKS_BLOCK == 16);
+
+/// Recognition line input height and supersampling factor shared by native and `rten` paths.
+#[cfg(feature = "paddle")]
+pub(crate) const REC_H: usize = 48;
+
+#[cfg(feature = "paddle")]
+#[inline]
+pub(crate) fn rec_supersample_k(thickness: f32) -> usize {
+    ((thickness / REC_H as f32).ceil() as usize).clamp(1, 4)
+}
 
 macro_rules! dispatch_avx2 {
     ($avx2:expr, $scalar:expr) => {{
@@ -12,18 +33,59 @@ macro_rules! dispatch_avx2 {
 
 // ---------- Bit-exact dispatchers & portable scalar oracles ----------
 
-/// Bit-exact NaN-safe threshold mask (`ABS`: `v.abs() > thr` else `v > thr`; `ONE`: `1`/`0` else `0xFF`/`0x00`).
+/// Bit-exact RGBA8 -> 8-bit luminance (straight alpha composited over white).
 #[inline(never)]
-pub(crate) fn gt_mask_f32<const ABS: bool, const ONE: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
-    assert_eq!(src.len(), out.len());
-    dispatch_avx2!(avx2::gt_mask_f32::<ABS, ONE>(src, thr, out), gt_mask_f32_scalar::<ABS, ONE>(src, thr, out))
+pub(crate) fn rgba_to_gray_row(src: &[u8], dst: &mut [u8]) {
+    let need = dst.len().checked_mul(4).expect("rgba row overflow");
+    assert!(src.len() >= need);
+    dispatch_avx2!(avx2::rgba_to_gray_row(src, dst), rgba_to_gray_row_scalar(src, dst))
 }
 
 #[inline(never)]
-pub(crate) fn gt_mask_f32_scalar<const ABS: bool, const ONE: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
-    let on = if ONE { 1u8 } else { 0xFFu8 };
-    for (o, &v) in out.iter_mut().zip(src) { *o = if (if ABS { v.abs() } else { v }) > thr { on } else { 0 }; }
+pub(crate) fn rgba_to_gray_row_scalar(src: &[u8], dst: &mut [u8]) {
+    for (x, out) in dst.iter_mut().enumerate() {
+        let (r, g, b, a) = (src[x * 4] as u32, src[x * 4 + 1] as u32, src[x * 4 + 2] as u32, src[x * 4 + 3] as u32);
+        let (r, g, b) = if a == 255 { (r, g, b) } else { let inv = 255 * (255 - a); ((r * a + inv) / 255, (g * a + inv) / 255, (b * a + inv) / 255) };
+        *out = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+    }
 }
+
+/// Bit-exact 2x2 grayscale box downsample row.
+#[inline(never)]
+pub(crate) fn downsample2x2_row(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
+    let need = dst.len().checked_mul(2).expect("downsample row overflow");
+    assert!(r0.len() >= need && r1.len() >= need);
+    dispatch_avx2!(avx2::downsample2x2_row(r0, r1, dst), downsample2x2_row_scalar(r0, r1, dst))
+}
+
+#[inline(never)]
+pub(crate) fn downsample2x2_row_scalar(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
+    for (x, out) in dst.iter_mut().enumerate() {
+        *out = ((r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32) >> 2) as u8;
+    }
+}
+
+#[inline(never)]
+fn gt_mask_f32_impl<const ABS: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
+    assert_eq!(src.len(), out.len());
+    dispatch_avx2!(avx2::gt_mask_f32::<ABS>(src, thr, out), gt_mask_f32_scalar_impl::<ABS>(src, thr, out))
+}
+
+#[inline(never)]
+fn gt_mask_f32_scalar_impl<const ABS: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
+    for (o, &v) in out.iter_mut().zip(src) { *o = if (if ABS { v.abs() } else { v }) > thr { 0xFF } else { 0 }; }
+}
+
+/// Bit-exact NaN-safe threshold mask (`v > thr` -> `0xFF`, else `0x00`).
+#[cfg(feature = "paddle")]
+pub(crate) fn gt_mask_f32(src: &[f32], thr: f32, out: &mut [u8]) { gt_mask_f32_impl::<false>(src, thr, out); }
+#[cfg(all(test, feature = "paddle"))]
+pub(crate) fn gt_mask_f32_scalar(src: &[f32], thr: f32, out: &mut [u8]) { gt_mask_f32_scalar_impl::<false>(src, thr, out); }
+
+/// Bit-exact NaN-safe absolute threshold mask (`v.abs() > thr` -> `0xFF`, else `0x00`).
+pub(crate) fn abs_gt_mask_f32(src: &[f32], thr: f32, out: &mut [u8]) { gt_mask_f32_impl::<true>(src, thr, out); }
+#[cfg(all(test, feature = "paddle"))]
+pub(crate) fn abs_gt_mask_f32_scalar(src: &[f32], thr: f32, out: &mut [u8]) { gt_mask_f32_scalar_impl::<true>(src, thr, out); }
 
 /// Find the first index `i >= start` with `mask[i] != 0` (or `mask.len()`).
 #[inline(never)]
@@ -37,26 +99,7 @@ pub(crate) fn find_next_nonzero_u8_scalar(mask: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// 8-connected DFS flood-fill from `start` over a `w x h` nonzero mask, clearing visited pixels.
-#[inline]
-pub(crate) fn flood_component_8(mask: &mut [u8], w: usize, h: usize, start: usize, stack: &mut Vec<(u32, u32)>, mut visit: impl FnMut(usize, usize, usize)) {
-    assert_eq!(mask.len(), w * h);
-    mask[start] = 0;
-    stack.clear();
-    stack.push(((start % w) as u32, (start / w) as u32));
-    while let Some((xu, yu)) = stack.pop() {
-        let (x, y) = (xu as usize, yu as usize);
-        visit(x, y, y * w + x);
-        let (nx0, nx1) = (x.saturating_sub(1), (x + 1).min(w - 1));
-        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-            for (dx, m) in mask[ny * w + nx0..=ny * w + nx1].iter_mut().enumerate() {
-                if *m != 0 { *m = 0; stack.push(((nx0 + dx) as u32, ny as u32)); }
-            }
-        }
-    }
-}
-
-/// Bit-exact `GrayImage::marks` background subtraction row (`B = 16`, `0.0625 = 2^-4` exact).
+/// Bit-exact `GrayImage::marks` background subtraction row (`MARKS_BLOCK = 16`, `1/16 = 0.0625` exact).
 #[inline(never)]
 pub(crate) fn marks_diff_row(half_row: &[u8], bg_y0: &[f32], bg_y1: &[f32], ty: f32, out_diff: &mut [f32]) {
     assert!(half_row.len() == out_diff.len() && !bg_y0.is_empty() && bg_y0.len() == bg_y1.len());
@@ -71,9 +114,9 @@ pub(crate) fn marks_diff_row_scalar(half_row: &[u8], bg_y0: &[f32], bg_y1: &[f32
 
 #[inline(never)]
 fn marks_diff_range_scalar(x_off: usize, half_row: &[u8], bg_y0: &[f32], bg_y1: &[f32], ty: f32, out_diff: &mut [f32]) {
-    let (last, inv_ty) = (bg_y0.len() - 1, 1.0 - ty);
+    let (last, inv_ty, inv_block) = (bg_y0.len() - 1, 1.0 - ty, 1.0 / MARKS_BLOCK as f32);
     for (i, (&h, d)) in half_row.iter().zip(out_diff).enumerate() {
-        let fx = (((x_off + i) as f32 + 0.5) * 0.0625 - 0.5).clamp(0.0, last as f32);
+        let fx = (((x_off + i) as f32 + 0.5) * inv_block - 0.5).clamp(0.0, last as f32);
         let (x0, x1) = ((fx as usize).min(last), ((fx as usize).min(last) + 1).min(last));
         let (tx, inv_tx) = (fx - x0 as f32, 1.0 - (fx - x0 as f32));
         let (top, bot) = (bg_y0[x0] * inv_tx + bg_y0[x1] * tx, bg_y1[x0] * inv_tx + bg_y1[x1] * tx);
@@ -81,10 +124,46 @@ fn marks_diff_range_scalar(x_off: usize, half_row: &[u8], bg_y0: &[f32], bg_y1: 
     }
 }
 
-/// Bit-exact interior bilinear grayscale row sampling for `snap_to_ink` (`(px, py)` in `[0.5, w-1.5] x [0.5, h-1.5]`).
+/// Validated bilinear grayscale row sampler hiding AVX2 signed-`i32` offset and interior bounds.
+pub(crate) struct GrayRowSampler<'a> {
+    gray: &'a GrayImage,
+    interior: bool,
+}
+
+impl<'a> GrayRowSampler<'a> {
+    pub fn new(gray: &'a GrayImage, quad: &Quad) -> Self {
+        let (max_ix, max_iy) = (gray.width as f32 - 1.501, gray.height as f32 - 1.501);
+        // AVX2 uses signed 32-bit offsets; keep f32 interpolation inside the spare edge pixel.
+        let interior = gray.data.len() <= i32::MAX as usize
+            && (2..=1 << 20).contains(&gray.width) && (2..=1 << 20).contains(&gray.height)
+            && quad.0.iter().all(|p| p.x >= 0.501 && p.x <= max_ix && p.y >= 0.501 && p.y <= max_iy);
+        Self { gray, interior }
+    }
+
+    #[inline]
+    pub fn sample_row(&self, rays: [&[f32]; 4], t: f32, out: &mut [u8]) {
+        if self.interior {
+            // SAFETY: `GrayRowSampler::new` proved `gray` dimensions and all 4 corners lie strictly
+            // inside `[0.501, w-1.501] x [0.501, h-1.501]`, so convex combinations stay in-bounds.
+            unsafe { sample_gray_row_interior(&self.gray.data, self.gray.width as usize, rays, t, out) };
+        } else {
+            sample_gray_row_clamped(self.gray, rays, t, out);
+        }
+    }
+}
+
+#[cold] #[inline(never)]
+fn sample_gray_row_clamped(gray: &GrayImage, rays: [&[f32]; 4], t: f32, row: &mut [u8]) {
+    for (x, out) in row.iter_mut().enumerate() {
+        *out = gray.sample(rays[0][x] + rays[2][x] * t, rays[1][x] + rays[3][x] * t).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Bit-exact interior bilinear grayscale row sampling (`(px, py)` must lie in `[0.5, w-1.5] x [0.5, h-1.5]`
+/// and `gray.len() <= i32::MAX`).
 #[inline(never)]
-pub(crate) fn sample_gray_row_interior(gray: &[u8], w: usize, rays: [&[f32]; 4], t: f32, out: &mut [u8]) {
-    debug_assert!(rays.iter().all(|r| r.len() >= out.len()));
+pub(crate) unsafe fn sample_gray_row_interior(gray: &[u8], w: usize, rays: [&[f32]; 4], t: f32, out: &mut [u8]) {
+    assert!(rays.iter().all(|r| r.len() >= out.len()));
     dispatch_avx2!(avx2::sample_gray_row_interior(gray, w, rays, t, out), sample_gray_row_interior_scalar(gray, w, rays, t, out))
 }
 
@@ -105,7 +184,8 @@ pub(crate) fn sample_gray_row_interior_scalar(gray: &[u8], w: usize, rays: [&[f3
 #[cfg(feature = "paddle")]
 #[inline(never)]
 pub(crate) fn accumulate_rgba_rows_if_opaque(rows: &[&[u8]], pixels: usize, out: &mut [[u32; 4]]) -> bool {
-    assert!(rows.len() <= 8 && out.len() >= pixels && rows.iter().all(|r| r.len() >= pixels * 4));
+    let need = pixels.checked_mul(4).expect("rgba row size overflow");
+    assert!(rows.len() <= 8 && out.len() >= pixels && rows.iter().all(|r| r.len() >= need));
     if !rows.is_empty() && pixels >= 8 {
         dispatch_avx2!(avx2::accumulate_rgba_rows_if_opaque(rows, pixels, out), accumulate_rgba_rows_if_opaque_scalar(rows, pixels, out))
     } else { accumulate_rgba_rows_if_opaque_scalar(rows, pixels, out) }
@@ -131,25 +211,67 @@ fn accumulate_rgba_rows_tail(rows: &[&[u8]], x0: usize, pixels: usize, out: &mut
     alpha_and == 0xFF
 }
 
+/// Prevalidated horizontal bilinear tap table proving every `x0[i], x1[i] < src_w`.
+#[cfg(feature = "paddle")]
+pub(crate) struct BilerpAxis {
+    src_w: u32,
+    x0: Vec<u32>,
+    x1: Vec<u32>,
+    tx: Vec<f32>,
+}
+
+#[cfg(feature = "paddle")]
+impl BilerpAxis {
+    pub fn new(src_w: u32, dst_w: usize, sx: f32) -> Self {
+        assert!(src_w >= 1);
+        let (mut x0, mut x1, mut tx) = (Vec::with_capacity(dst_w), Vec::with_capacity(dst_w), Vec::with_capacity(dst_w));
+        for ox in 0..dst_w {
+            let f = ((ox as f32 + 0.5) * sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let a = (f as u32).min(src_w - 1);
+            x0.push(a);
+            x1.push((a + 1).min(src_w - 1));
+            tx.push(f - a as f32);
+        }
+        Self { src_w, x0, x1, tx }
+    }
+
+    #[inline] pub fn tap(&self, ox: usize) -> (u32, u32, f32) { (self.x0[ox], self.x1[ox], self.tx[ox]) }
+}
+
 /// Bit-exact bilinear upsample of opaque RGBA rows `(row0, row1)` to BGR-LUT NHWC `out_bgr`.
 /// Returns `false` if any sampled pixel has `alpha != 255`.
 #[cfg(feature = "paddle")]
 #[inline(never)]
 pub(crate) fn resize_up_rgba_to_bgr_if_opaque(
-    row0: &[u8], row1: &[u8], x0: &[u32], x1: &[u32], tx: &[f32], ty: f32,
+    row0: &[u8], row1: &[u8], axis: &BilerpAxis, x_range: Range<usize>, ty: f32,
     lut: &[[f32; 256]; 3], out_bgr: &mut [f32],
 ) -> bool {
-    let n = x0.len();
-    assert!(x1.len() == n && tx.len() == n && out_bgr.len() >= n * 3);
-    dispatch_avx2!(
-        avx2::resize_up_rgba_to_bgr_if_opaque(row0, row1, x0, x1, tx, ty, lut, out_bgr),
-        resize_up_rgba_to_bgr_if_opaque_scalar(row0, row1, x0, x1, tx, ty, lut, out_bgr)
-    )
+    let n = x_range.len();
+    let need_bytes = (axis.src_w as usize).checked_mul(4).expect("rgba row size overflow");
+    assert!(x_range.end <= axis.x0.len() && out_bgr.len() >= n * 3 && row0.len() >= need_bytes && row1.len() >= need_bytes);
+    let (x0, x1, tx) = (&axis.x0[x_range.clone()], &axis.x1[x_range.clone()], &axis.tx[x_range]);
+    if axis.src_w <= i32::MAX as u32 {
+        dispatch_avx2!(
+            avx2::resize_up_rgba_to_bgr_if_opaque(row0, row1, x0, x1, tx, ty, lut, out_bgr),
+            resize_up_rgba_to_bgr_if_opaque_slices(row0, row1, x0, x1, tx, ty, lut, out_bgr)
+        )
+    } else {
+        resize_up_rgba_to_bgr_if_opaque_slices(row0, row1, x0, x1, tx, ty, lut, out_bgr)
+    }
+}
+
+#[cfg(all(test, feature = "paddle"))]
+pub(crate) fn resize_up_rgba_to_bgr_if_opaque_scalar(
+    row0: &[u8], row1: &[u8], axis: &BilerpAxis, x_range: Range<usize>, ty: f32,
+    lut: &[[f32; 256]; 3], out_bgr: &mut [f32],
+) -> bool {
+    resize_up_rgba_to_bgr_if_opaque_slices(row0, row1, &axis.x0[x_range.clone()], &axis.x1[x_range.clone()], &axis.tx[x_range], ty, lut, out_bgr)
 }
 
 #[cfg(feature = "paddle")]
 #[inline(never)]
-pub(crate) fn resize_up_rgba_to_bgr_if_opaque_scalar(
+#[allow(clippy::too_many_arguments)]
+fn resize_up_rgba_to_bgr_if_opaque_slices(
     row0: &[u8], row1: &[u8], x0: &[u32], x1: &[u32], tx: &[f32], ty: f32,
     lut: &[[f32; 256]; 3], out_bgr: &mut [f32],
 ) -> bool {
@@ -167,6 +289,55 @@ pub(crate) fn resize_up_rgba_to_bgr_if_opaque_scalar(
     alpha_and == 0xFF
 }
 
+/// Crop one line strip into NHWC `[REC_H, bw, 3]` normalized to `[-1, 1]` BGR (`p0 + t*(p1 - p0)`, zero drift).
+#[cfg(feature = "paddle")]
+#[inline(never)]
+pub(crate) fn crop_line_nhwc(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, dst: &mut [f32]) {
+    assert!(wi > 0 && bw >= wi && dst.len() >= REC_H * bw * 3);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && let Some(ribs) = strip.two_ribs()
+        && img.width() >= 2 && img.height() >= 2 && img.width().max(img.height()) <= 1 << 20
+    {
+        let (max_x, max_y) = (img.width() as f32 - 1.51, img.height() as f32 - 1.51);
+        if [ribs.0, ribs.1, ribs.2, ribs.3].iter().all(|p| p.x >= 0.51 && p.x <= max_x && p.y >= 0.51 && p.y <= max_y) {
+            let k = rec_supersample_k(strip.thickness());
+            dst[..REC_H * bw * 3].fill(0.0);
+            unsafe { avx2::crop_line_2rib_interior(img, strip, ribs, wi, bw, k, dst) };
+            return;
+        }
+    }
+    crop_line_nhwc_scalar(img, strip, wi, bw, dst);
+}
+
+#[cfg(feature = "paddle")]
+#[inline(never)]
+fn crop_line_scalar_row(img: ImageRef<'_>, strip: &Strip, wi: usize, k: usize, v: usize, u_range: Range<usize>, dst_row: &mut [f32]) {
+    let (wi_f, h_f, k_f, n_f) = (wi as f32, REC_H as f32, k as f32, (k * k) as f32);
+    for u in u_range {
+        let mut acc = [0.0f32; 3];
+        for sy in 0..k {
+            let t = (v as f32 + (sy as f32 + 0.5) / k_f) / h_f;
+            for sx in 0..k {
+                let p = strip.at((u as f32 + (sx as f32 + 0.5) / k_f) / wi_f, t);
+                let px = img.sample(p.x, p.y);
+                for c in 0..3 { acc[c] += px[c]; }
+            }
+        }
+        for (dst_c, acc_c) in dst_row[u * 3..u * 3 + 3].iter_mut().zip([acc[2], acc[1], acc[0]]) { *dst_c = (acc_c / n_f / 255.0 - 0.5) / 0.5; }
+    }
+}
+
+/// Portable scalar oracle for `crop_line_nhwc` (exact IEEE division matching `paddle::read_chunk`).
+#[cfg(feature = "paddle")]
+#[inline(never)]
+pub(crate) fn crop_line_nhwc_scalar(img: ImageRef<'_>, strip: &Strip, wi: usize, bw: usize, dst: &mut [f32]) {
+    assert!(wi > 0 && bw >= wi && dst.len() >= REC_H * bw * 3);
+    dst[..REC_H * bw * 3].fill(0.0);
+    let k = rec_supersample_k(strip.thickness());
+    for v in 0..REC_H { crop_line_scalar_row(img, strip, wi, k, v, 0..wi, &mut dst[v * bw * 3..(v + 1) * bw * 3]); }
+}
+
 // ---------- Non-FMA AVX2 kernels (strictly `enable = "avx2"` WITHOUT `fma` for bit-exact IEEE parity) ----------
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -174,10 +345,18 @@ mod avx2 {
     #[cfg(target_arch = "x86")] use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")] use std::arch::x86_64::*;
 
-    use super::{find_next_nonzero_u8_scalar, gt_mask_f32_scalar, marks_diff_range_scalar, sample_gray_row_interior_scalar};
+    use super::{
+        downsample2x2_row_scalar, find_next_nonzero_u8_scalar, gt_mask_f32_scalar_impl,
+        marks_diff_range_scalar, rgba_to_gray_row_scalar, sample_gray_row_interior_scalar,
+    };
+    #[cfg(feature = "paddle")]
+    use super::{crop_line_scalar_row, REC_H};
+    #[cfg(feature = "paddle")]
+    use crate::{geom::Strip, ImageRef, Point};
 
     #[inline] #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn bilerp_ps(p00: __m256, p10: __m256, p01: __m256, p11: __m256, tx: __m256, omt_x: __m256, ty: __m256, omt_y: __m256) -> __m256 {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn bilerp_ps(p00: __m256, p10: __m256, p01: __m256, p11: __m256, tx: __m256, omt_x: __m256, ty: __m256, omt_y: __m256) -> __m256 {
         let top = _mm256_add_ps(_mm256_mul_ps(p00, omt_x), _mm256_mul_ps(p10, tx));
         let bot = _mm256_add_ps(_mm256_mul_ps(p01, omt_x), _mm256_mul_ps(p11, tx));
         _mm256_add_ps(_mm256_mul_ps(top, omt_y), _mm256_mul_ps(bot, ty))
@@ -185,7 +364,8 @@ mod avx2 {
 
     #[cfg(feature = "paddle")]
     #[inline] #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn bilerp_rgba8_avx2(g00: __m256i, g10: __m256i, g01: __m256i, g11: __m256i, tx: __m256, omt_x: __m256, ty: __m256, omt_y: __m256) -> (__m256, __m256, __m256) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn bilerp_rgba8(g00: __m256i, g10: __m256i, g01: __m256i, g11: __m256i, tx: __m256, omt_x: __m256, ty: __m256, omt_y: __m256) -> (__m256, __m256, __m256) {
         let (mask_ff, g) = (_mm256_set1_epi32(0xff), [g00, g10, g01, g11]);
         let ch = |[a, b, c, d]: [__m256i; 4]| unsafe {
             let f = |v| _mm256_cvtepi32_ps(_mm256_and_si256(v, mask_ff));
@@ -195,26 +375,56 @@ mod avx2 {
     }
 
     #[inline] #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn store_u32x8_as_u8x8(v: __m256i, dst: *mut u8) {
+    unsafe fn store_u32x8_as_u8x8(v: __m256i, dst: *mut u8) {
         let p16 = _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
         unsafe { _mm_storel_epi64(dst as *mut __m128i, _mm_packus_epi16(p16, p16)) };
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn gt_mask_f32<const ABS: bool, const ONE: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
+    pub(super) unsafe fn rgba_to_gray_row(src: &[u8], dst: &mut [u8]) {
+        let (w, sp, dp, mut x) = (dst.len(), src.as_ptr(), dst.as_mut_ptr(), 0usize);
+        let (mask_ff, alpha_mask) = (_mm256_set1_epi32(0xff), _mm256_set1_epi32(0xff00_0000u32 as i32));
+        let (c77, c150, c29) = (_mm256_set1_epi32(77), _mm256_set1_epi32(150), _mm256_set1_epi32(29));
+        while x + 8 <= w {
+            let px = unsafe { _mm256_loadu_si256(sp.add(x * 4) as *const __m256i) };
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_and_si256(px, alpha_mask), alpha_mask)) == -1 {
+                let (r, g, b) = (_mm256_and_si256(px, mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff), _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff));
+                let y = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(r, c77), _mm256_mullo_epi32(g, c150)), _mm256_mullo_epi32(b, c29));
+                unsafe { store_u32x8_as_u8x8(_mm256_srli_epi32(y, 8), dp.add(x)) };
+            } else { rgba_to_gray_row_scalar(&src[x * 4..(x + 8) * 4], &mut dst[x..x + 8]); }
+            x += 8;
+        }
+        if x < w { rgba_to_gray_row_scalar(&src[x * 4..w * 4], &mut dst[x..w]); }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn downsample2x2_row(r0: &[u8], r1: &[u8], dst: &mut [u8]) {
+        let (hw, p0, p1, dp, ones, mut x) = (dst.len(), r0.as_ptr(), r1.as_ptr(), dst.as_mut_ptr(), _mm256_set1_epi8(1), 0usize);
+        while x + 16 <= hw {
+            let s0 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p0.add(2 * x) as *const __m256i) }, ones);
+            let s1 = _mm256_maddubs_epi16(unsafe { _mm256_loadu_si256(p1.add(2 * x) as *const __m256i) }, ones);
+            let avg = _mm256_srli_epi16(_mm256_add_epi16(s0, s1), 2);
+            let ordered = _mm256_permute4x64_epi64(_mm256_packus_epi16(avg, avg), 0xD8);
+            unsafe { _mm_storeu_si128(dp.add(x) as *mut __m128i, _mm256_castsi256_si128(ordered)) };
+            x += 16;
+        }
+        if x < hw { downsample2x2_row_scalar(&r0[2 * x..2 * hw], &r1[2 * x..2 * hw], &mut dst[x..hw]); }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gt_mask_f32<const ABS: bool>(src: &[f32], thr: f32, out: &mut [u8]) {
         let (n, sp, dp, mut i) = (src.len(), src.as_ptr(), out.as_mut_ptr(), 0usize);
-        let (v_thr, abs_mask, ones16) = (_mm256_set1_ps(thr), _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)), _mm_set1_epi8(1));
+        let (v_thr, abs_mask) = (_mm256_set1_ps(thr), _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
         while i + 16 <= n {
             let (mut v0, mut v1) = unsafe { (_mm256_loadu_ps(sp.add(i)), _mm256_loadu_ps(sp.add(i + 8))) };
             if ABS { (v0, v1) = (_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask)); }
             // Ordered quiet comparison ensures NaN > thr evaluates to 0.
             let (c0, c1) = (_mm256_castps_si256(_mm256_cmp_ps(v0, v_thr, _CMP_GT_OQ)), _mm256_castps_si256(_mm256_cmp_ps(v1, v_thr, _CMP_GT_OQ)));
-            let mut b16 = _mm_packs_epi16(_mm_packs_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256(c0, 1)), _mm_packs_epi32(_mm256_castsi256_si128(c1), _mm256_extracti128_si256(c1, 1)));
-            if ONE { b16 = _mm_and_si128(b16, ones16); }
+            let b16 = _mm_packs_epi16(_mm_packs_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256(c0, 1)), _mm_packs_epi32(_mm256_castsi256_si128(c1), _mm256_extracti128_si256(c1, 1)));
             unsafe { _mm_storeu_si128(dp.add(i) as *mut __m128i, b16) };
             i += 16;
         }
-        gt_mask_f32_scalar::<ABS, ONE>(&src[i..], thr, &mut out[i..]);
+        gt_mask_f32_scalar_impl::<ABS>(&src[i..], thr, &mut out[i..]);
     }
 
     #[target_feature(enable = "avx2")]
@@ -230,7 +440,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn marks_diff_row(half_row: &[u8], bg_y0: &[f32], bg_y1: &[f32], ty: f32, out_diff: &mut [f32]) {
-        // B = 16 and x < 2^23: each aligned 8-pixel block maps to 1 `(x0, x1)` pair and 1 of 3 exact power-of-two `tx` vectors.
+        // MARKS_BLOCK = 16 and x < 2^23: each aligned 8-pixel block maps to 1 `(x0, x1)` pair and 1 of 3 exact power-of-two `tx` vectors.
         let (hw, last) = (out_diff.len(), bg_y0.len() - 1);
         let (v_ty, v_inv_ty, v_zero, v_one) = (_mm256_set1_ps(ty), _mm256_set1_ps(1.0 - ty), _mm256_setzero_ps(), _mm256_set1_ps(1.0));
         let tx_lo = _mm256_setr_ps(1.0 / 32.0, 3.0 / 32.0, 5.0 / 32.0, 7.0 / 32.0, 9.0 / 32.0, 11.0 / 32.0, 13.0 / 32.0, 15.0 / 32.0);
@@ -306,6 +516,7 @@ mod avx2 {
 
     #[cfg(feature = "paddle")]
     #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn resize_up_rgba_to_bgr_if_opaque(
         row0: &[u8], row1: &[u8], x0: &[u32], x1: &[u32], tx: &[f32], ty: f32,
         lut: &[[f32; 256]; 3], out_bgr: &mut [f32],
@@ -321,7 +532,7 @@ mod avx2 {
             let (g00, g10) = unsafe { (_mm256_i32gather_epi32::<4>(r0, vx0), _mm256_i32gather_epi32::<4>(r0, vx1)) };
             let (g01, g11) = unsafe { (_mm256_i32gather_epi32::<4>(r1, vx0), _mm256_i32gather_epi32::<4>(r1, vx1)) };
             alpha_and = _mm256_and_si256(alpha_and, _mm256_and_si256(_mm256_and_si256(g00, g10), _mm256_and_si256(g01, g11)));
-            let (rf, gf, bf) = unsafe { bilerp_rgba8_avx2(g00, g10, g01, g11, vtx, _mm256_sub_ps(v_one, vtx), v_ty, v_omty) };
+            let (rf, gf, bf) = unsafe { bilerp_rgba8(g00, g10, g01, g11, vtx, _mm256_sub_ps(v_one, vtx), v_ty, v_omty) };
             let (mut ri, mut gi, mut bi) = ([0i32; 8], [0i32; 8], [0i32; 8]);
             unsafe {
                 _mm256_storeu_si256(ri.as_mut_ptr().cast(), _mm256_cvttps_epi32(rf));
@@ -337,11 +548,61 @@ mod avx2 {
             i += 8;
         }
         _mm256_movemask_epi8(_mm256_cmpeq_epi8(alpha_and, alpha_mask)) == -1
-            && (i == n || super::resize_up_rgba_to_bgr_if_opaque_scalar(row0, row1, &x0[i..], &x1[i..], &tx[i..], ty, lut, &mut out_bgr[i * 3..]))
+            && (i == n || super::resize_up_rgba_to_bgr_if_opaque_slices(row0, row1, &x0[i..], &x1[i..], &tx[i..], ty, lut, &mut out_bgr[i * 3..]))
+    }
+
+    #[cfg(feature = "paddle")]
+    #[inline(never)] #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn crop_line_2rib_interior(img: ImageRef<'_>, strip: &Strip, ribs: (Point, Point, Point, Point), wi: usize, bw: usize, k: usize, dst: &mut [f32]) {
+        let ((tl, bl, tr, br), data, stride) = (ribs, img.data().as_ptr(), img.stride());
+        let (wi_f, h_f, k_f, n_f) = (wi as f32, REC_H as f32, k as f32, (k * k) as f32);
+        let (v_tlx, v_tly, v_blx, v_bly) = (_mm256_set1_ps(tl.x), _mm256_set1_ps(tl.y), _mm256_set1_ps(bl.x), _mm256_set1_ps(bl.y));
+        let (v_dtx, v_dty, v_dbx, v_dby) = (_mm256_set1_ps(tr.x - tl.x), _mm256_set1_ps(tr.y - tl.y), _mm256_set1_ps(br.x - bl.x), _mm256_set1_ps(br.y - bl.y));
+        let (v_wi, v_half, v_one, v_255, v_two, v_n, lanes07) = (_mm256_set1_ps(wi_f), _mm256_set1_ps(0.5), _mm256_set1_ps(1.0), _mm256_set1_ps(255.0), _mm256_set1_ps(2.0), _mm256_set1_ps(n_f), _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0));
+        let lerp = |a, d, t| _mm256_add_ps(a, _mm256_mul_ps(d, t));
+        let sample8 = |px: __m256, py: __m256| -> Option<[__m256; 3]> {
+            let (fx, fy) = (_mm256_sub_ps(px, v_half), _mm256_sub_ps(py, v_half));
+            let (x0_v, y0_v) = (_mm256_cvttps_epi32(fx), _mm256_cvttps_epi32(fy));
+            let (tx, ty) = (_mm256_sub_ps(fx, _mm256_cvtepi32_ps(x0_v)), _mm256_sub_ps(fy, _mm256_cvtepi32_ps(y0_v)));
+            let (mut x0s, mut y0s, mut p, mut all_opaque) = ([0i32; 8], [0i32; 8], [[0i32; 8]; 4], u64::MAX);
+            unsafe { _mm256_storeu_si256(x0s.as_mut_ptr().cast(), x0_v); _mm256_storeu_si256(y0s.as_mut_ptr().cast(), y0_v); }
+            for i in 0..8 {
+                let o0 = y0s[i] as usize * stride + x0s[i] as usize * 4;
+                let (p0, p1) = unsafe { (std::ptr::read_unaligned(data.add(o0) as *const u64), std::ptr::read_unaligned(data.add(o0 + stride) as *const u64)) };
+                all_opaque &= p0 & p1;
+                (p[0][i], p[1][i], p[2][i], p[3][i]) = (p0 as u32 as i32, (p0 >> 32) as u32 as i32, p1 as u32 as i32, (p1 >> 32) as u32 as i32);
+            }
+            if (all_opaque & 0xFF00_0000_FF00_0000) != 0xFF00_0000_FF00_0000 { return None; }
+            unsafe {
+                let ld = |q: &[i32; 8]| _mm256_loadu_si256(q.as_ptr().cast());
+                let (vr, vg, vb) = bilerp_rgba8(ld(&p[0]), ld(&p[1]), ld(&p[2]), ld(&p[3]), tx, _mm256_sub_ps(v_one, tx), ty, _mm256_sub_ps(v_one, ty));
+                Some([vr, vg, vb])
+            }
+        };
+        for v in 0..REC_H {
+            let (row, mut u) = (&mut dst[v * bw * 3..(v + 1) * bw * 3], 0usize);
+            while u + 8 <= wi {
+                let (u_vec, mut acc, mut ok) = (_mm256_add_ps(_mm256_set1_ps(u as f32), lanes07), [_mm256_setzero_ps(); 3], true);
+                'sub: for sy in 0..k {
+                    let v_t = _mm256_set1_ps((v as f32 + (sy as f32 + 0.5) / k_f) / h_f);
+                    for sx in 0..k {
+                        let s = _mm256_div_ps(_mm256_add_ps(u_vec, _mm256_set1_ps((sx as f32 + 0.5) / k_f)), v_wi);
+                        let (tx, ty, bx, by) = (lerp(v_tlx, v_dtx, s), lerp(v_tly, v_dty, s), lerp(v_blx, v_dbx, s), lerp(v_bly, v_dby, s));
+                        let (px, py) = (lerp(tx, _mm256_sub_ps(bx, tx), v_t), lerp(ty, _mm256_sub_ps(by, ty), v_t));
+                        if let Some(rgb) = sample8(px, py) { for c in 0..3 { acc[c] = _mm256_add_ps(acc[c], rgb[c]); } } else { ok = false; break 'sub; }
+                    }
+                }
+                if ok {
+                    let mut ch = [[0.0f32; 8]; 3];
+                    for (dst_c, a) in ch.iter_mut().zip([acc[2], acc[1], acc[0]]) {
+                        let avg = if k == 1 { a } else { _mm256_div_ps(a, v_n) };
+                        unsafe { _mm256_storeu_ps(dst_c.as_mut_ptr(), _mm256_mul_ps(_mm256_sub_ps(_mm256_div_ps(avg, v_255), v_half), v_two)) };
+                    }
+                    for i in 0..8 { row[(u + i) * 3..(u + i) * 3 + 3].copy_from_slice(&[ch[0][i], ch[1][i], ch[2][i]]); }
+                } else { crop_line_scalar_row(img, strip, wi, k, v, u..u + 8, row); }
+                u += 8;
+            }
+            if u < wi { crop_line_scalar_row(img, strip, wi, k, v, u..wi, row); }
+        }
     }
 }
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) use avx2::store_u32x8_as_u8x8;
-#[cfg(all(feature = "paddle", any(target_arch = "x86", target_arch = "x86_64")))]
-pub(crate) use avx2::bilerp_rgba8_avx2;

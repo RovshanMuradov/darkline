@@ -3,31 +3,32 @@
 
 use std::collections::HashMap;
 
-pub(crate) enum AttrValue<'a> { Float(f32), Int(i64), String(&'a str), Tensor(Tensor), Ints(Vec<i64>) }
-pub(crate) struct Node<'a> { pub op_type: &'a str, pub inputs: Vec<&'a str>, pub output: &'a str, pub attrs: Vec<(&'a str, AttrValue<'a>)> }
+enum AttrValue<'a> { Float(f32), Int(i64), String(&'a str), Tensor(Tensor), Ints(Vec<i64>) }
+pub(super) struct Node<'a> { pub op_type: &'a str, pub inputs: Vec<&'a str>, pub output: &'a str, attrs: Vec<(&'a str, AttrValue<'a>)> }
 
 impl<'a> Node<'a> {
-    #[inline(never)] pub fn attr(&self, name: &str) -> Option<&AttrValue<'a>> { self.attrs.iter().rev().find_map(|(k, v)| (*k == name).then_some(v)) }
+    #[inline(never)] fn attr(&self, name: &str) -> Option<&AttrValue<'a>> { self.attrs.iter().rev().find_map(|(k, v)| (*k == name).then_some(v)) }
+    pub fn has_attr(&self, name: &str) -> bool { self.attr(name).is_some() }
     pub fn attr_i(&self, name: &str) -> Option<i64> { match self.attr(name) { Some(AttrValue::Int(v)) => Some(*v), _ => None } }
     pub fn attr_f(&self, name: &str) -> Option<f32> { match self.attr(name) { Some(AttrValue::Float(v)) => Some(*v), _ => None } }
     pub fn attr_s(&self, name: &str) -> Option<&'a str> { match self.attr(name) { Some(AttrValue::String(s)) => Some(*s), _ => None } }
     pub fn attr_ints(&self, name: &str) -> Option<&[i64]> { match self.attr(name) { Some(AttrValue::Ints(v)) => Some(v), _ => None } }
 }
 
-pub(crate) enum TensorData { F32(Vec<f32>), I64(Vec<i64>), I32 }
-pub(crate) struct Tensor { pub dims: Vec<usize>, pub data: TensorData }
+enum TensorData { F32(Vec<f32>), I64(Vec<i64>), I32 }
+pub(super) struct Tensor { pub dims: Vec<usize>, data: TensorData }
 impl Tensor {
     pub fn as_f32(&self) -> Option<&[f32]> { match &self.data { TensorData::F32(v) => Some(v), _ => None } }
     pub fn as_i64(&self) -> Option<&[i64]> { match &self.data { TensorData::I64(v) => Some(v), _ => None } }
     pub fn scalar_f32(&self) -> Option<f32> { let s = self.as_f32()?; (s.len() == 1).then(|| s[0]) }
 }
 
-pub(crate) struct Graph<'a> { pub input: &'a str, pub output: &'a str, pub nodes: Vec<Node<'a>>, pub initializers: HashMap<&'a str, Tensor> }
+pub(super) struct Graph<'a> { pub input: &'a str, pub output: &'a str, pub nodes: Vec<Node<'a>>, pub initializers: HashMap<&'a str, Tensor> }
 
 /// Parse an ONNX `ModelProto` (opset >= 11, single input/output) into a zero-copy `Graph`,
 /// collapsing `Identity` chains and folding `Constant` tensors into `initializers`.
 #[inline(never)]
-pub(crate) fn parse_onnx(bytes: &[u8]) -> Option<Graph<'_>> {
+pub(super) fn parse_onnx(bytes: &[u8]) -> Option<Graph<'_>> {
     let (mut graph_bytes, mut opset) = (None, 0i64);
     Proto::scan(bytes, &mut |p, f, w| {
         match (f, w) {

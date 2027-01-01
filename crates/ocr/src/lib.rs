@@ -197,6 +197,78 @@ fn models_dir_from(override_dir: Option<&OsStr>, home: Option<&OsStr>, userprofi
     home.map_or_else(|| PathBuf::from("."), PathBuf::from).join(".cache/reader-ocr/models")
 }
 
+/// Optional handle to an engine's already-initialized worker pool for non-blocking parallel
+/// preprocessing and postprocessing (zero-sized on `wasm32` or without `paddle`).
+#[derive(Clone, Copy)]
+pub(crate) struct WorkPool<'a>(
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))] Option<&'a native::EnginePool>,
+    #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))] std::marker::PhantomData<&'a ()>,
+);
+
+impl<'a> WorkPool<'a> {
+    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+    pub const NONE: Self = Self(None);
+    #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))]
+    pub const NONE: Self = Self(std::marker::PhantomData);
+
+    pub fn for_engine(engine: &'a dyn Engine) -> Self {
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        {
+            Self(engine.as_any().and_then(|a| a.downcast_ref::<paddle::PaddleEngine>()).and_then(paddle::PaddleEngine::active_native_pool))
+        }
+        #[cfg(not(all(feature = "paddle", not(target_arch = "wasm32"))))]
+        {
+            let _ = engine;
+            Self::NONE
+        }
+    }
+
+    // Function-pointer dispatch avoids emitting `FnOnce::call_once` vtable shims for `&dyn Fn`.
+    #[inline(never)]
+    fn try_par_ranges_raw(self, enable: bool, total: usize, min_chunk: usize, align: usize, func: fn(*const (), usize, usize), data: *const ()) {
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        if enable && let Some(pool) = self.0 && pool.num_threads() > 1 {
+            let mut chunk = total.div_ceil(pool.num_threads() * 2).max(min_chunk);
+            if align > 1 { chunk = chunk.div_ceil(align) * align; }
+            let data_addr = data as usize;
+            pool.try_par_for(total.div_ceil(chunk), |_tid, ci| func(data_addr as *const (), ci * chunk, ((ci + 1) * chunk).min(total)));
+            return;
+        }
+        let _ = (enable, min_chunk, align);
+        func(data, 0, total);
+    }
+
+    #[inline]
+    pub fn try_par_ranges<F: Fn(usize, usize) + Sync>(self, enable: bool, total: usize, min_chunk: usize, align: usize, f: F) {
+        fn call<F: Fn(usize, usize) + Sync>(d: *const (), a: usize, b: usize) { unsafe { (&*(d as *const F))(a, b) }; }
+        self.try_par_ranges_raw(enable, total, min_chunk, align, call::<F>, std::ptr::from_ref(&f).cast());
+    }
+
+    pub fn try_par_filter_map_with<T: Send, U: Send, S: Default + Send>(
+        self,
+        items: Vec<T>,
+        min_par: usize,
+        f: impl Fn(T, &mut S) -> Option<U> + Sync,
+    ) -> Vec<U> {
+        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
+        if items.len() > min_par && let Some(pool) = self.0 && pool.num_threads() > 1 {
+            let mut in_slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+            let mut out_slots: Vec<Option<U>> = (0..in_slots.len()).map(|_| None).collect();
+            let mut scratches: Vec<S> = (0..pool.num_threads()).map(|_| S::default()).collect();
+            let (ia, oa) = (in_slots.as_mut_ptr() as usize, out_slots.as_mut_ptr() as usize);
+            pool.try_par_for_with(&mut scratches, in_slots.len(), |sc, i| {
+                // SAFETY: `i` is claimed uniquely in `0..in_slots.len()`.
+                let item = unsafe { (*(ia as *mut Option<T>).add(i)).take().unwrap() };
+                unsafe { *(oa as *mut Option<U>).add(i) = f(item, sc) };
+            });
+            return out_slots.into_iter().flatten().collect();
+        }
+        let _ = min_par;
+        let mut scratch = S::default();
+        items.into_iter().filter_map(|x| f(x, &mut scratch)).collect()
+    }
+}
+
 /// The OCR front end: a list of engines in order of preference, plus the
 /// shared post-processing (filtering, box refinement, layout, transform).
 #[derive(Clone, Default)]
@@ -308,27 +380,23 @@ impl Ocr {
             None => PixelRect { x: 0, y: 0, width: image.width(), height: image.height() },
         };
         let sub = image.crop(region);
-        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-        let _scope = native::pool::enter(&engine);
+        let pre_pool = WorkPool::for_engine(engine.as_ref());
         // One grayscale copy serves the blank check and box refinement.
-        let gray = sub.to_gray();
-        let blank = opts.skip_blank && gray.is_blank(px_per_mm(req.transform));
+        let gray = sub.to_gray_in(pre_pool);
+        let blank = opts.skip_blank && gray.is_blank_in(px_per_mm(req.transform), pre_pool);
         let mut raw = if blank { Vec::new() } else { engine.recognize(sub, opts, cancel)? };
         cancel.check()?;
-        #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-        let _fallback_scope;
         // Vision cannot read vertical CJK and returns nothing for it. When the
         // caller says the page is Chinese, Japanese or Korean, try the next
         // engine that supports the request.
         if raw.is_empty() && !blank && opts.engine.is_none() && wants_cjk(&opts.languages)
             && let Some(next) = self.engines.iter().find(|e| !Arc::ptr_eq(e, &engine) && e.supports(&opts.languages)) {
                 engine = next.clone();
-                #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-                { _fallback_scope = native::pool::enter(&engine); }
                 raw = engine.recognize(sub, opts, cancel)?;
                 cancel.check()?;
             }
-        Ok(finish_text_layer(image, opts.refine_boxes.then_some(&gray), region, raw, opts, req.transform, engine.name_for(opts)))
+        let post_pool = WorkPool::for_engine(engine.as_ref());
+        Ok(finish_text_layer_in(image, opts.refine_boxes.then_some(&gray), region, raw, opts, req.transform, engine.name_for(opts), post_pool))
     }
 }
 
@@ -336,7 +404,12 @@ impl Ocr {
 /// `region`, lay them out into blocks and build the layer, mapping quads through `transform`
 /// when given.
 pub fn finish_text_layer(image: ImageRef<'_>, gray: Option<&GrayImage>, region: PixelRect, raw: Vec<RawLine>, options: &OcrOptions, transform: Option<Affine>, engine: String) -> TextLayer {
-    let lines = refine::finish_lines(raw, gray, options.min_confidence);
+    finish_text_layer_in(image, gray, region, raw, options, transform, engine, WorkPool::NONE)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_text_layer_in(image: ImageRef<'_>, gray: Option<&GrayImage>, region: PixelRect, raw: Vec<RawLine>, options: &OcrOptions, transform: Option<Affine>, engine: String, pool: WorkPool<'_>) -> TextLayer {
+    let lines = refine::finish_lines_in(raw, gray, options.min_confidence, pool);
     let offset = Point::new(region.x as f32, region.y as f32);
     let lines = lines
         .into_iter()

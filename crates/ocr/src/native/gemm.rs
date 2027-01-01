@@ -2,20 +2,24 @@
 //! epilogues (Bias, Residual, ReLU, GELU, CTC), `aarch64` NEON (`4x16` & `4x12`) and `wasm32`
 //! SIMD128 (`4x8`) parity kernels, weight prepacker, page-wide zero-logit `MC=96` CTC, and
 //! portable scalar oracle.
-#![allow(clippy::too_many_arguments)]
 
-use crate::native::math::{gelu_scalar, hardswish_scalar, sigmoid_scalar, silu_scalar};
-use crate::native::pool::{par_or_single, AlignedBuf, EnginePool, ThreadScratch};
+use super::math::{gelu_scalar, hardswish_scalar, sigmoid_scalar, silu_scalar};
+use super::pool::{par_or_single, AlignedBuf, EnginePool, ThreadScratch};
 
 /// Blocking parameters tuned for Zen 3 (32 KB L1d, 512 KB L2, 32 MB L3); divisible by MR=6 and MR=4.
-pub(crate) const MC: usize = 96;
+pub(super) const MC: usize = 96;
 const MC_CTC_MAX: usize = 96;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PanelWidth { #[default] N16, N24 }
+pub(super) enum PanelWidth { #[default] N16, N24 }
 
 impl PanelWidth {
-    #[inline] pub fn nr(self) -> usize { match self { PanelWidth::N16 => 16, PanelWidth::N24 => 24 } }
+    #[inline] pub fn nr(self) -> usize { match self { Self::N16 => 16, Self::N24 => 24 } }
+    #[cfg(target_arch = "x86_64")]
+    #[inline] pub(self) fn mr_avx2(self) -> usize { match self { Self::N16 => 6, Self::N24 => 4 } }
+    // `KC_N16 = 384` (24 KB) and `KC_N24 = 256` (24 KB) keep one B-panel + 48-row AccStrip (<= 4.5 KB) in Zen 3 L1d.
+    #[cfg(target_arch = "x86_64")]
+    #[inline] pub(self) fn kc_avx2(self) -> usize { match self { Self::N16 => 384, Self::N24 => 256 } }
     /// `N24` (`4x24`: 1.71 FMAs/load) for 24-divisible non-16-divisible widths (`24, 120, 360`); `N16` otherwise.
     #[inline] pub fn auto(n: usize) -> Self { if n.is_multiple_of(24) && !n.is_multiple_of(16) { Self::N24 } else { Self::N16 } }
     /// Hybrid `(K, N)` selector for non-GELU layers (`N24` when B-panel fits L1d `k <= 256`).
@@ -25,8 +29,13 @@ impl PanelWidth {
 }
 
 /// Prepacked weight matrix stored in 64-byte-aligned `[ceil(N/NR), K, NR]` panels.
-#[derive(Default)]
-pub(crate) struct PackedB { pub data: AlignedBuf, pub k: usize, pub n: usize, pub panel: PanelWidth }
+pub(super) struct PackedB { pub data: AlignedBuf, pub k: usize, pub n: usize, pub panel: PanelWidth }
+
+/// Reusable backing slot for dynamically column-scaled `PackedB` weights (cannot be read without scaling first).
+pub(super) struct PackedBScratch(PackedB);
+impl Default for PackedBScratch {
+    fn default() -> Self { Self(PackedB { data: AlignedBuf::new(), k: 0, n: 0, panel: PanelWidth::N16 }) }
+}
 
 impl PackedB {
     /// Pack ONNX `Conv` weights `[O, I, KH, KW]` into `[N/NR, KH*KW*I, NR]` (`ky, kx, c` order).
@@ -68,14 +77,14 @@ impl PackedB {
         unsafe { self.data.as_ptr().add((pb * self.k + k_offset) * self.panel.nr()) }
     }
 
-    /// Multiply every output column `n` by `scale[n]` into reusable `dst` for zero-spill ASM.
+    /// Multiply every output column `n` by `scale[n]` into reusable `dst`, returning the valid borrow.
     #[inline(never)]
-    pub fn scale_cols_into(&self, scale: &[f32], dst: &mut PackedB) {
-        debug_assert!(scale.len() >= self.n);
-        let nr = self.panel.nr();
-        dst.data.ensure_len(self.n.div_ceil(nr) * self.k * nr);
-        (dst.k, dst.n, dst.panel) = (self.k, self.n, self.panel);
-        let (src, out) = (self.data.as_slice(), dst.data.as_mut_slice());
+    pub fn scale_cols_into<'s>(&self, scale: &[f32], dst: &'s mut PackedBScratch) -> &'s PackedB {
+        assert!(scale.len() >= self.n);
+        let (nr, out_b) = (self.panel.nr(), &mut dst.0);
+        let out = out_b.data.acquire(self.n.div_ceil(nr) * self.k * nr);
+        (out_b.k, out_b.n, out_b.panel) = (self.k, self.n, self.panel);
+        let src = self.data.as_slice();
         for (pb, panel) in scale[..self.n].chunks(nr).enumerate() {
             let mut padded = [0.0f32; 24];
             padded[..panel.len()].copy_from_slice(panel);
@@ -85,14 +94,19 @@ impl PackedB {
                 for l in 0..nr { out[off + l] = src[off + l] * padded[l]; }
             }
         }
+        out_b
     }
 }
 
+/// One contiguous K-slice of input `A` aligned with `B[k_off..k_off + k_len]`.
+#[derive(Clone, Copy)]
+pub(super) struct KSlice { pub a: *const f32, pub k_off: usize, pub k_len: usize }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Activation { None, Relu, Gelu, Silu, Sigmoid, HardSwish { alpha: f32, beta: f32 } }
+pub(super) enum Activation { None, Relu, Gelu, Silu, Sigmoid, HardSwish { alpha: f32, beta: f32 } }
 
 #[inline]
-pub(crate) fn apply_act_scalar(x: f32, act: Activation) -> f32 {
+pub(super) fn apply_act_scalar(x: f32, act: Activation) -> f32 {
     match act {
         Activation::None => x,
         Activation::Relu => x.max(0.0),
@@ -105,7 +119,7 @@ pub(crate) fn apply_act_scalar(x: f32, act: Activation) -> f32 {
 
 /// Fused output epilogue: `v = act(acc + bias + residual)`, optional `gap_acc += v`.
 #[derive(Clone, Copy)]
-pub(crate) struct Epilogue<'a> {
+pub(super) struct Epilogue<'a> {
     pub bias: Option<&'a [f32]>, pub residual: Option<(*const f32, usize)>,
     pub act: Activation, pub gap_acc: Option<*mut f32>,
 }
@@ -124,29 +138,52 @@ impl<'a> Epilogue<'a> {
 #[repr(C, align(32))]
 struct AccTile([f32; 128]);
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+struct CtcState {
+    max: [f32; MC_CTC_MAX],
+    thresh: [f32; MC_CTC_MAX],
+    argmax: [u32; MC_CTC_MAX],
+    sum_exp: [f32; MC_CTC_MAX],
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+impl CtcState {
+    fn new() -> Self {
+        Self { max: [f32::NEG_INFINITY; MC_CTC_MAX], thresh: [f32::NEG_INFINITY; MC_CTC_MAX], argmax: [0; MC_CTC_MAX], sum_exp: [0.0; MC_CTC_MAX] }
+    }
+
+    fn write_output(&self, rm: usize, is_line_start: &[bool], cls_out: &mut [u32], prob_out: &mut [f32]) {
+        for r in 0..rm {
+            let c = self.argmax[r];
+            cls_out[r] = c;
+            prob_out[r] = if c != 0 && (r == 0 || is_line_start[r] || c != self.argmax[r - 1]) { 1.0 / self.sum_exp[r] } else { 0.0 };
+        }
+    }
+}
+
 /// An in-place residual must be read through the same borrow that writes the output.
-pub(crate) enum Output<'a> { Write(Option<&'a [f32]>, Activation), Add(&'a [f32]) }
+pub(super) enum Output<'a> { Write(Option<&'a [f32]>, Activation), Add(&'a [f32]) }
 
 // ---------- Runtime CPU dispatch & scalar oracles ----------
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
-pub(crate) fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")] { is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") }
-    #[cfg(not(target_arch = "x86_64"))] { false }
+pub(super) fn has_avx2_fma() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
 }
 
 /// Execute `C[0..m, 0..N] = epilogue(A[0..m, 0..K] * B_packed[0..K, 0..N])` on the current thread.
 #[inline(never)]
-pub(crate) unsafe fn gemm_packed_tile(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
+pub(super) unsafe fn gemm_packed_tile(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
     if m == 0 || b.n == 0 || b.k == 0 { return; }
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() { unsafe { avx2::gemm_packed_tile(a, lda, b, c, ldc, m, epi) }; return; }
-    unsafe { gemm_packed_multi_k(&[(a, 0, b.k)], lda, b, c, ldc, m, epi) };
+    unsafe { gemm_packed_multi_k(&[KSlice { a, k_off: 0, k_len: b.k }], lda, b, c, ldc, m, epi) };
 }
 
 /// GEMM over contiguous rows. A worker already processing a line owns the full tile.
 #[inline(never)]
-pub(crate) fn gemm_packed(pool: Option<&EnginePool>, a: &[f32], b: &PackedB, c: &mut [f32], m: usize, output: Output<'_>) {
+pub(super) fn gemm_packed(pool: Option<&EnginePool>, a: &[f32], b: &PackedB, c: &mut [f32], m: usize, output: Output<'_>) {
     if m == 0 || b.n == 0 { return; }
     assert!(b.k > 0 && b.k <= a.len() / m && b.n <= c.len() / m);
     let (a_addr, dst) = (a.as_ptr() as usize, c.as_mut_ptr());
@@ -173,14 +210,14 @@ unsafe fn store_scalar(mut v: f32, col: usize, row_offset: usize, dst_row: *mut 
 
 /// Portable scalar oracle for `gemm_packed_tile` (kept intact for checkasm).
 #[cfg(test)]
-pub(crate) unsafe fn gemm_packed_tile_scalar(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
-    unsafe { gemm_packed_multi_k_scalar(&[(a, 0, b.k)], lda, b, c, ldc, m, epi) };
+pub(super) unsafe fn gemm_packed_tile_scalar(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
+    unsafe { gemm_packed_multi_k_scalar(&[KSlice { a, k_off: 0, k_len: b.k }], lda, b, c, ldc, m, epi) };
 }
 
 /// Multi-slice K-accumulation for direct NHWC convolutions (`3x3` / `2x2`) with zero im2col.
 #[inline(never)]
-pub(crate) unsafe fn gemm_packed_multi_k(
-    slices: &[(*const f32, usize, usize)], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>,
+pub(super) unsafe fn gemm_packed_multi_k(
+    slices: &[KSlice], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>,
 ) {
     if m == 0 || b.n == 0 { return; }
     #[cfg(target_arch = "x86_64")]
@@ -192,16 +229,16 @@ pub(crate) unsafe fn gemm_packed_multi_k(
 }
 
 #[inline(never)]
-pub(crate) unsafe fn gemm_packed_multi_k_scalar(
-    slices: &[(*const f32, usize, usize)], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>,
+pub(super) unsafe fn gemm_packed_multi_k_scalar(
+    slices: &[KSlice], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>,
 ) {
     let (nr, n_panels) = (b.panel.nr(), b.n.div_ceil(b.panel.nr()));
     for r in 0..m {
         let (c_row, res_row) = (unsafe { c.add(r * ldc) }, epi.residual.map(|(p, ldr)| unsafe { p.add(r * ldr) }));
         for pb in 0..n_panels {
             let (n0, n_len, mut acc) = (pb * nr, (b.n - pb * nr).min(nr), [0.0f32; 24]);
-            for &(a_base, k_off, k_len) in slices {
-                let (a_row, b_base) = (unsafe { a_base.add(r * lda) }, b.panel_ptr(pb, k_off));
+            for &KSlice { a, k_off, k_len } in slices {
+                let (a_row, b_base) = (unsafe { a.add(r * lda) }, b.panel_ptr(pb, k_off));
                 for kk in 0..k_len {
                     let (av, bp) = (unsafe { *a_row.add(kk) }, unsafe { b_base.add(kk * nr) });
                     for (l, acc_l) in acc.iter_mut().enumerate().take(n_len) { *acc_l += av * unsafe { *bp.add(l) }; }
@@ -216,7 +253,7 @@ pub(crate) unsafe fn gemm_packed_multi_k_scalar(
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{store_scalar, AccTile, Activation, Epilogue, PackedB, PanelWidth, MC, MC_CTC_MAX};
+    use super::{store_scalar, AccTile, Activation, CtcState, Epilogue, KSlice, PackedB, PanelWidth, MC, MC_CTC_MAX};
     use crate::native::math::{
         asm_gelu_4x8, avx2_gelu_ps, avx2_hardswish_ps, avx2_sigmoid_ps, avx2_silu_ps, exp_avx2,
         hsum256_ps, GeluConsts, GELU_CONSTS,
@@ -225,18 +262,19 @@ mod avx2 {
     use std::mem::{offset_of, MaybeUninit};
     use std::ptr::{null, null_mut};
 
-    // `KC_N16 = 384` (24 KB) and `KC_N24 = 256` (24 KB) keep one B-panel + 48-row AccStrip (<= 4.5 KB) in Zen 3 L1d.
-    const KC_N16: usize = 384;
-    const KC_N24: usize = 256;
-
     #[repr(C, align(32))] struct AccStrip([f32; 48 * 24]);
     #[repr(C, align(32))] struct SmallStrip([f32; 24 * 24]); // 2.3 KB (< 4 KB page, zero stack probe)
     #[repr(C)] #[derive(Clone, Copy)] struct MultiKSlice { a_ptr: *const f32, b_ptr: *const f32, k_len: usize }
 
+    /// Epilogue mode passed to inline ASM at `[ep + 48]`. `Gelu` and `Ctc` are `6x16` (`N16`) only.
+    #[repr(usize)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MicroEpiMode { Plain = 0, Relu = 1, Gelu = 2, Ctc = 3 }
+
     #[repr(C)] #[derive(Clone, Copy)]
     struct MicroEpi {
         acc_in: *const f32, bias: *const f32, res: *const f32, ldr: usize,          // +0, +8, +16, +24
-        out: *mut f32, ldc: usize, flags: usize, scratch: *mut f32,                 // +32, +40, +48 (0=plain,1=relu,2=gelu,3=ctc), +56
+        out: *mut f32, ldc: usize, mode: MicroEpiMode, scratch: *mut f32,           // +32, +40, +48, +56
         gelu_consts: *const GeluConsts, thresh: *const f32,                         // +64, +72
         slices: *const MultiKSlice, ns: usize,                                      // +80, +88
     }
@@ -244,29 +282,34 @@ mod avx2 {
     const _: () = {
         assert!(offset_of!(MultiKSlice, a_ptr) == 0 && offset_of!(MultiKSlice, b_ptr) == 8 && offset_of!(MultiKSlice, k_len) == 16 && size_of::<MultiKSlice>() == 24);
         assert!(offset_of!(MicroEpi, acc_in) == 0 && offset_of!(MicroEpi, bias) == 8 && offset_of!(MicroEpi, res) == 16 && offset_of!(MicroEpi, ldr) == 24);
-        assert!(offset_of!(MicroEpi, out) == 32 && offset_of!(MicroEpi, ldc) == 40 && offset_of!(MicroEpi, flags) == 48 && offset_of!(MicroEpi, scratch) == 56);
+        assert!(offset_of!(MicroEpi, out) == 32 && offset_of!(MicroEpi, ldc) == 40 && offset_of!(MicroEpi, mode) == 48 && offset_of!(MicroEpi, scratch) == 56);
         assert!(offset_of!(MicroEpi, gelu_consts) == 64 && offset_of!(MicroEpi, thresh) == 72 && offset_of!(MicroEpi, slices) == 80 && offset_of!(MicroEpi, ns) == 88);
     };
 
     impl MicroEpi {
         const PLAIN: Self = Self {
             acc_in: null(), bias: null(), res: null(), ldr: 0, out: null_mut(), ldc: 0,
-            flags: 0, scratch: null_mut(), gelu_consts: &GELU_CONSTS, thresh: null(), slices: null(), ns: 0,
+            mode: MicroEpiMode::Plain, scratch: null_mut(), gelu_consts: &GELU_CONSTS, thresh: null(), slices: null(), ns: 0,
         };
         #[inline]
-        unsafe fn for_panel(epi: &Epilogue<'_>, n0: usize, ldc_b: usize, flags: Option<usize>, tile_ptr: *mut f32, nr: usize) -> Self {
-            if let Some(fl) = flags {
-                Self { bias: epi.bias.map_or(null(), |bs| unsafe { bs.as_ptr().add(n0) }), ldr: epi.residual.map_or(0, |(_, l)| l * 4), ldc: ldc_b, flags: fl, scratch: tile_ptr, ..Self::PLAIN }
-            } else {
-                Self { out: tile_ptr, ldc: nr * 4, ..Self::PLAIN }
-            }
+        unsafe fn fused(epi: &Epilogue<'_>, n0: usize, ldc_b: usize, mode: MicroEpiMode, gelu_scratch: *mut f32) -> Self {
+            Self { bias: epi.bias.map_or(null(), |bs| unsafe { bs.as_ptr().add(n0) }), ldr: epi.residual.map_or(0, |(_, l)| l * 4), ldc: ldc_b, mode, scratch: gelu_scratch, ..Self::PLAIN }
+        }
+        #[inline]
+        const fn to_strip(strip_ptr: *mut f32, nr: usize) -> Self {
+            Self { out: strip_ptr, ldc: nr * 4, ..Self::PLAIN }
         }
     }
 
     #[inline]
-    fn fast_epi_flags(epi: &Epilogue<'_>, is_n16: bool, full_panel: bool) -> Option<usize> {
+    fn fast_epi_mode(epi: &Epilogue<'_>, panel: PanelWidth, full_panel: bool) -> Option<MicroEpiMode> {
         if !full_panel || epi.gap_acc.is_some() { return None; }
-        match epi.act { Activation::None => Some(0), Activation::Relu => Some(1), Activation::Gelu if is_n16 => Some(2), _ => None }
+        match epi.act {
+            Activation::None => Some(MicroEpiMode::Plain),
+            Activation::Relu => Some(MicroEpiMode::Relu),
+            Activation::Gelu if panel == PanelWidth::N16 => Some(MicroEpiMode::Gelu),
+            _ => None,
+        }
     }
 
     macro_rules! asm_ymm0_11 {
@@ -460,8 +503,12 @@ mod avx2 {
     ));
 
     #[inline] #[target_feature(enable = "avx2,fma")]
-    unsafe fn call_ukernel(is_n16: bool, lda_b: usize, n_tiles: usize, ep: &mut MicroEpi) -> usize {
-        if is_n16 { unsafe { ukernel_6x16_asm(lda_b, n_tiles, ep) } } else { unsafe { ukernel_4x24_asm(lda_b, n_tiles, ep) } }
+    unsafe fn call_ukernel(panel: PanelWidth, lda_b: usize, n_tiles: usize, ep: &mut MicroEpi) -> usize {
+        debug_assert!(panel == PanelWidth::N16 || matches!(ep.mode, MicroEpiMode::Plain | MicroEpiMode::Relu));
+        match panel {
+            PanelWidth::N16 => unsafe { ukernel_6x16_asm(lda_b, n_tiles, ep) },
+            PanelWidth::N24 => unsafe { ukernel_4x24_asm(lda_b, n_tiles, ep) },
+        }
     }
 
     #[inline] #[target_feature(enable = "avx2,fma")] #[allow(clippy::needless_range_loop)]
@@ -482,7 +529,9 @@ mod avx2 {
 
     /// Compact `#[inline(never)]` AVX2+FMA tail microkernel (`rm < mr`): 2-row + 1-row loop.
     #[inline(never)] #[target_feature(enable = "avx2,fma")]
-    unsafe fn ukernel_tail(rm: usize, nr: usize, a_ptr: *const f32, lda: usize, b_ptr: *const f32, k: usize, c_ptr: *mut f32, accumulate: bool) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn ukernel_tail(rm: usize, panel: PanelWidth, a_ptr: *const f32, lda: usize, b_ptr: *const f32, k: usize, c_ptr: *mut f32, accumulate: bool) {
+        let nr = panel.nr();
         macro_rules! run_nvec {
             ($nvec:literal) => {{
                 let mut r = 0usize;
@@ -490,7 +539,7 @@ mod avx2 {
                 if r < rm { unsafe { tail_step::<1, $nvec>(a_ptr.add(r * lda), lda, b_ptr, k, c_ptr.add(r * nr), accumulate) }; }
             }};
         }
-        if nr == 16 { run_nvec!(2); } else { run_nvec!(3); }
+        match panel { PanelWidth::N16 => run_nvec!(2), PanelWidth::N24 => run_nvec!(3) }
     }
 
     #[inline] #[target_feature(enable = "avx2,fma")]
@@ -506,6 +555,7 @@ mod avx2 {
     }
 
     #[inline(never)] #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn store_epilogue(tile: *mut f32, nr: usize, m_len: usize, n0: usize, n_len: usize, out: *mut f32, ldc: usize, epi: Epilogue<'_>) {
         let (full_vecs, tail) = (n_len / 8, n_len % 8);
         let (mut b_vec, mut g_vec) = ([_mm256_setzero_ps(); 3], [_mm256_setzero_ps(); 3]);
@@ -532,18 +582,17 @@ mod avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn gemm_packed_tile(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
-        if b.k > if b.panel == PanelWidth::N16 { KC_N16 } else { KC_N24 } {
+        if b.k > b.panel.kc_avx2() {
             unsafe { gemm_packed_tile_multikc(a, lda, b, c, ldc, m, epi) };
         } else {
-            unsafe { gemm_packed_slices(&[(a, 0, b.k)], lda, b, c, ldc, m, epi) };
+            unsafe { gemm_packed_slices(&[KSlice { a, k_off: 0, k_len: b.k }], lda, b, c, ldc, m, epi) };
         }
     }
 
     /// Multi-KC L1d-blocked path (`k > KC`). Kept `#[inline(never)]` so `k <= KC` avoids a 4.5 KB stack probe.
     #[inline(never)] #[target_feature(enable = "avx2,fma")]
     unsafe fn gemm_packed_tile_multikc(a: *const f32, lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
-        let is_n16 = b.panel == PanelWidth::N16;
-        let (mr, nr, kc) = if is_n16 { (6, 16, KC_N16) } else { (4, 24, KC_N24) };
+        let (mr, nr, kc) = (b.panel.mr_avx2(), b.panel.nr(), b.panel.kc_avx2());
         let (mut strip, mut gscratch) = (MaybeUninit::<AccStrip>::uninit(), MaybeUninit::<AccTile>::uninit());
         let (strip_ptr, gscratch_ptr) = (strip.as_mut_ptr() as *mut f32, gscratch.as_mut_ptr() as *mut f32);
         let (k, n, lda_b, ldc_b, mut m0) = (b.k, b.n, lda * 4, ldc * 4, 0usize);
@@ -553,30 +602,29 @@ mod avx2 {
             let rm_tail = m_blk - full_m;
             for pb in 0..n.div_ceil(nr) {
                 let (n0, n_len, mut kk) = (pb * nr, (n - pb * nr).min(nr), 0usize);
-                let flags = fast_epi_flags(&epi, is_n16, n_len == nr);
-                let base_ep = unsafe { MicroEpi::for_panel(&epi, n0, ldc_b, flags, gscratch_ptr, nr) };
+                let fast_mode = fast_epi_mode(&epi, b.panel, n_len == nr);
+                let fused_ep = fast_mode.map(|mode| unsafe { MicroEpi::fused(&epi, n0, ldc_b, mode, gscratch_ptr) });
                 while kk < k {
                     let (kl, bp) = ((k - kk).min(kc), b.panel_ptr(pb, kk));
                     let is_last = kk + kl == k;
                     if n_tiles > 0 {
                         let sl = MultiKSlice { a_ptr: unsafe { a_blk.add(kk) }, b_ptr: bp, k_len: kl };
-                        let fused = is_last && flags.is_some();
-                        let mut ep = if fused {
-                            let mut e = base_ep;
-                            e.out = unsafe { c_blk.add(n0) };
-                            if let Some((rp, _)) = epi_blk.residual { e.res = unsafe { rp.add(n0) }; }
-                            e
-                        } else {
-                            MicroEpi { out: strip_ptr, ldc: nr * 4, ..MicroEpi::PLAIN }
+                        let mut ep = match (is_last, fused_ep) {
+                            (true, Some(mut e)) => {
+                                e.out = unsafe { c_blk.add(n0) };
+                                if let Some((rp, _)) = epi_blk.residual { e.res = unsafe { rp.add(n0) }; }
+                                e
+                            }
+                            _ => MicroEpi::to_strip(strip_ptr, nr),
                         };
                         ep.acc_in = if kk > 0 { strip_ptr.cast_const() } else { null() };
                         (ep.slices, ep.ns) = (&sl, 1);
-                        unsafe { call_ukernel(is_n16, lda_b, n_tiles, &mut ep) };
-                        if is_last && !fused { unsafe { store_epilogue(strip_ptr, nr, full_m, n0, n_len, c_blk, ldc, epi_blk) }; }
+                        unsafe { call_ukernel(b.panel, lda_b, n_tiles, &mut ep) };
+                        if is_last && fused_ep.is_none() { unsafe { store_epilogue(strip_ptr, nr, full_m, n0, n_len, c_blk, ldc, epi_blk) }; }
                     }
                     if rm_tail > 0 {
                         let slot = unsafe { strip_ptr.add(full_m * nr) };
-                        unsafe { ukernel_tail(rm_tail, nr, a_blk.add(full_m * lda + kk), lda, bp, kl, slot, kk > 0) };
+                        unsafe { ukernel_tail(rm_tail, b.panel, a_blk.add(full_m * lda + kk), lda, bp, kl, slot, kk > 0) };
                         if is_last { unsafe { store_epilogue(slot, nr, rm_tail, n0, n_len, c_blk.add(full_m * ldc), ldc, epi_blk.offset_rows(full_m)) }; }
                     }
                     kk += kl;
@@ -586,64 +634,69 @@ mod avx2 {
         }
     }
 
+    struct PanelTileCtx<'a> {
+        b: &'a PackedB,
+        pb: usize,
+        lda: usize,
+        ldc: usize,
+        c_blk: *mut f32,
+        strip_ptr: *mut f32,
+        epi_blk: Epilogue<'a>,
+        fused_ep: Option<MicroEpi>,
+    }
+
     #[cold] #[inline(never)] #[target_feature(enable = "avx2,fma")]
-    unsafe fn run_multi_k_tiles(
-        is_n16: bool, nr: usize, mr: usize, n_tiles: usize, slices: &[(*const f32, usize, usize)], m0: usize,
-        lda: usize, lda_b: usize, b: &PackedB, pb: usize, tile_ptr: *mut f32, c_blk: *mut f32, ldc: usize,
-        n0: usize, n_len: usize, epi_blk: Epilogue<'_>, flags: Option<usize>, base_ep: MicroEpi,
-    ) {
-        let n_chunks = slices.len().div_ceil(4).max(1);
+    unsafe fn run_multi_k_tiles(ctx: &PanelTileCtx<'_>, slices: &[KSlice], m0: usize, n_tiles: usize) {
+        let (mr, nr, lda_b) = (ctx.b.panel.mr_avx2(), ctx.b.panel.nr(), ctx.lda * 4);
+        let (n0, n_len, n_chunks) = (ctx.pb * nr, (ctx.b.n - ctx.pb * nr).min(nr), slices.len().div_ceil(4).max(1));
         for t in 0..n_tiles {
             let (r, mut has_acc) = (t * mr, false);
             for ci in 0..n_chunks {
                 let chunk = &slices[(ci * 4).min(slices.len())..((ci + 1) * 4).min(slices.len())];
                 let (mut msl, mut ns) = ([MultiKSlice { a_ptr: null(), b_ptr: null(), k_len: 0 }; 4], 0usize);
-                for &(a_base, k_off, k_len) in chunk {
-                    if k_len > 0 { msl[ns] = MultiKSlice { a_ptr: unsafe { a_base.add((m0 + r) * lda) }, b_ptr: b.panel_ptr(pb, k_off), k_len }; ns += 1; }
+                for &KSlice { a, k_off, k_len } in chunk {
+                    if k_len > 0 { msl[ns] = MultiKSlice { a_ptr: unsafe { a.add((m0 + r) * ctx.lda) }, b_ptr: ctx.b.panel_ptr(ctx.pb, k_off), k_len }; ns += 1; }
                 }
                 let is_last = ci + 1 == n_chunks;
                 if ns == 0 && !is_last { continue; }
-                let mut ep = if is_last {
-                    let mut e = base_ep;
-                    if flags.is_some() {
-                        e.out = unsafe { c_blk.add(r * ldc + n0) };
-                        if let Some((rp, ldr)) = epi_blk.residual { e.res = unsafe { rp.add(r * ldr + n0) }; }
+                let mut ep = match (is_last, ctx.fused_ep) {
+                    (true, Some(mut e)) => {
+                        e.out = unsafe { ctx.c_blk.add(r * ctx.ldc + n0) };
+                        if let Some((rp, ldr)) = ctx.epi_blk.residual { e.res = unsafe { rp.add(r * ldr + n0) }; }
+                        e
                     }
-                    e
-                } else { MicroEpi { out: tile_ptr, ldc: nr * 4, ..MicroEpi::PLAIN } };
-                (ep.acc_in, ep.slices, ep.ns) = (if has_acc { tile_ptr } else { null() }, msl.as_ptr(), ns);
-                unsafe { call_ukernel(is_n16, lda_b, 1, &mut ep) };
+                    _ => MicroEpi::to_strip(ctx.strip_ptr, nr),
+                };
+                (ep.acc_in, ep.slices, ep.ns) = (if has_acc { ctx.strip_ptr } else { null() }, msl.as_ptr(), ns);
+                unsafe { call_ukernel(ctx.b.panel, lda_b, 1, &mut ep) };
                 has_acc = true;
             }
-            if flags.is_none() { unsafe { store_epilogue(tile_ptr, nr, mr, n0, n_len, c_blk.add(r * ldc), ldc, epi_blk.offset_rows(r)) }; }
+            if ctx.fused_ep.is_none() { unsafe { store_epilogue(ctx.strip_ptr, nr, mr, n0, n_len, ctx.c_blk.add(r * ctx.ldc), ctx.ldc, ctx.epi_blk.offset_rows(r)) }; }
         }
     }
 
     /// Unified single-KC and multi-K AVX2+FMA GEMM driver (non-generic over `PanelWidth`).
     #[inline(never)] #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn gemm_packed_slices(slices: &[(*const f32, usize, usize)], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
-        let is_n16 = b.panel == PanelWidth::N16;
-        let (mr, nr, mut strip) = (if is_n16 { 6 } else { 4 }, if is_n16 { 16 } else { 24 }, MaybeUninit::<SmallStrip>::uninit());
+    pub(super) unsafe fn gemm_packed_slices(slices: &[KSlice], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
+        let (mr, nr, mut strip) = (b.panel.mr_avx2(), b.panel.nr(), MaybeUninit::<SmallStrip>::uninit());
         let (strip_ptr, n, lda_b, ldc_b, fast_slices, mut m0) = (strip.as_mut_ptr() as *mut f32, b.n, lda * 4, ldc * 4, slices.len() <= 4, 0usize);
         while m0 < m {
             let (m_blk, c_blk, epi_blk) = ((m - m0).min(MC), unsafe { c.add(m0 * ldc) }, epi.offset_rows(m0));
             let (n_tiles, full_m) = (m_blk / mr, (m_blk / mr) * mr);
             for pb in 0..n.div_ceil(nr) {
                 let (n0, n_len) = (pb * nr, (n - pb * nr).min(nr));
-                let flags = fast_epi_flags(&epi, is_n16, n_len == nr);
-                let base_ep = unsafe { MicroEpi::for_panel(&epi, n0, ldc_b, flags, strip_ptr, nr) };
+                let fused_ep = fast_epi_mode(&epi, b.panel, n_len == nr).map(|mode| unsafe { MicroEpi::fused(&epi, n0, ldc_b, mode, strip_ptr) });
                 if n_tiles > 0 {
                     if fast_slices {
                         let (mut msl, mut ns) = ([MultiKSlice { a_ptr: null(), b_ptr: null(), k_len: 0 }; 4], 0usize);
-                        for &(a_base, k_off, k_len) in slices {
-                            if k_len > 0 { msl[ns] = MultiKSlice { a_ptr: unsafe { a_base.add(m0 * lda) }, b_ptr: b.panel_ptr(pb, k_off), k_len }; ns += 1; }
+                        for &KSlice { a, k_off, k_len } in slices {
+                            if k_len > 0 { msl[ns] = MultiKSlice { a_ptr: unsafe { a.add(m0 * lda) }, b_ptr: b.panel_ptr(pb, k_off), k_len }; ns += 1; }
                         }
-                        if flags.is_some() {
-                            let mut ep = base_ep;
+                        if let Some(mut ep) = fused_ep {
                             ep.out = unsafe { c_blk.add(n0) };
                             if let Some((rp, _)) = epi_blk.residual { ep.res = unsafe { rp.add(n0) }; }
                             (ep.slices, ep.ns) = (msl.as_ptr(), ns);
-                            unsafe { call_ukernel(is_n16, lda_b, n_tiles, &mut ep) };
+                            unsafe { call_ukernel(b.panel, lda_b, n_tiles, &mut ep) };
                         } else {
                             // Batch up to 24 rows per ASM call into 2.3 KB L1d strip, then apply epilogue once.
                             let (batch_tiles, mut r) = (24 / mr, 0usize);
@@ -651,23 +704,24 @@ mod avx2 {
                                 let bt = ((full_m - r) / mr).min(batch_tiles);
                                 let mut b_msl = msl;
                                 for s in &mut b_msl[..ns] { s.a_ptr = unsafe { s.a_ptr.add(r * lda) }; }
-                                let mut ep = base_ep;
+                                let mut ep = MicroEpi::to_strip(strip_ptr, nr);
                                 (ep.slices, ep.ns) = (b_msl.as_ptr(), ns);
                                 unsafe {
-                                    call_ukernel(is_n16, lda_b, bt, &mut ep);
+                                    call_ukernel(b.panel, lda_b, bt, &mut ep);
                                     store_epilogue(strip_ptr, nr, bt * mr, n0, n_len, c_blk.add(r * ldc), ldc, epi_blk.offset_rows(r));
                                 }
                                 r += bt * mr;
                             }
                         }
                     } else {
-                        unsafe { run_multi_k_tiles(is_n16, nr, mr, n_tiles, slices, m0, lda, lda_b, b, pb, strip_ptr, c_blk, ldc, n0, n_len, epi_blk, flags, base_ep) };
+                        let ctx = PanelTileCtx { b, pb, lda, ldc, c_blk, strip_ptr, epi_blk, fused_ep };
+                        unsafe { run_multi_k_tiles(&ctx, slices, m0, n_tiles) };
                     }
                 }
                 if full_m < m_blk {
                     let (rm, row, mut first) = (m_blk - full_m, m0 + full_m, true);
-                    for &(a_base, k_off, k_len) in slices {
-                        if k_len > 0 { unsafe { ukernel_tail(rm, nr, a_base.add(row * lda), lda, b.panel_ptr(pb, k_off), k_len, strip_ptr, !first) }; first = false; }
+                    for &KSlice { a, k_off, k_len } in slices {
+                        if k_len > 0 { unsafe { ukernel_tail(rm, b.panel, a.add(row * lda), lda, b.panel_ptr(pb, k_off), k_len, strip_ptr, !first) }; first = false; }
                     }
                     if first { unsafe { std::ptr::write_bytes(strip_ptr, 0, mr * nr) }; }
                     unsafe { store_epilogue(strip_ptr, nr, rm, n0, n_len, c_blk.add(full_m * ldc), ldc, epi_blk.offset_rows(full_m)) };
@@ -676,8 +730,6 @@ mod avx2 {
             m0 += m_blk;
         }
     }
-
-    struct CtcState { max: [f32; MC_CTC_MAX], thresh: [f32; MC_CTC_MAX], argmax: [u32; MC_CTC_MAX], sum_exp: [f32; MC_CTC_MAX] }
 
     #[cold] #[target_feature(enable = "avx2,fma")]
     unsafe fn ctc_update_rows_16(tile_ptr: *const f32, r0: usize, r_len: usize, n0: usize, n_len: usize, st: &mut CtcState) {
@@ -702,11 +754,11 @@ mod avx2 {
         debug_assert!(rm <= MC_CTC_MAX);
         let (c_dict, k, lda_b, mut tile) = (w_ctc.n, w_ctc.k, w_ctc.k * 4, MaybeUninit::<AccTile>::uninit());
         let tile_ptr = tile.as_mut_ptr() as *mut f32;
-        let mut st = CtcState { max: [f32::NEG_INFINITY; MC_CTC_MAX], thresh: [f32::NEG_INFINITY; MC_CTC_MAX], argmax: [0; MC_CTC_MAX], sum_exp: [0.0; MC_CTC_MAX] };
+        let mut st = CtcState::new();
         for pb in 0..c_dict.div_ceil(16) {
             let (n0, n_len, bp, mut padded_bias) = (pb * 16, (c_dict - pb * 16).min(16), w_ctc.panel_ptr(pb, 0), [f32::NEG_INFINITY; 16]);
             let bias_p = if n_len == 16 { unsafe { bias.as_ptr().add(n0) } } else { padded_bias[..n_len].copy_from_slice(&bias[n0..n0 + n_len]); padded_bias.as_ptr() };
-            let (mut ep, mut r) = (MicroEpi { bias: bias_p, out: tile_ptr, flags: 3, ns: 1, ..MicroEpi::PLAIN }, 0usize);
+            let (mut ep, mut r) = (MicroEpi { bias: bias_p, out: tile_ptr, mode: MicroEpiMode::Ctc, ns: 1, ..MicroEpi::PLAIN }, 0usize);
             while r + 6 <= rm {
                 let sl = MultiKSlice { a_ptr: unsafe { a_ptr.add(r * k) }, b_ptr: bp, k_len: k };
                 (ep.thresh, ep.slices) = (unsafe { st.thresh.as_ptr().add(r) }, &sl);
@@ -715,7 +767,7 @@ mod avx2 {
             }
             if r < rm {
                 let (r_len, b0, b1) = (rm - r, unsafe { _mm256_loadu_ps(bias_p) }, unsafe { _mm256_loadu_ps(bias_p.add(8)) });
-                unsafe { ukernel_tail(r_len, 16, a_ptr.add(r * k), k, bp, k, tile_ptr, false) };
+                unsafe { ukernel_tail(r_len, PanelWidth::N16, a_ptr.add(r * k), k, bp, k, tile_ptr, false) };
                 for dr in 0..r_len {
                     let src = unsafe { tile_ptr.add(dr * 16) };
                     unsafe { _mm256_store_ps(src, _mm256_add_ps(_mm256_load_ps(src), b0)); _mm256_store_ps(src.add(8), _mm256_add_ps(_mm256_load_ps(src.add(8)), b1)); }
@@ -723,22 +775,18 @@ mod avx2 {
                 unsafe { ctc_update_rows_16(tile_ptr, r, r_len, n0, n_len, &mut st) };
             }
         }
-        for r in 0..rm {
-            let c = st.argmax[r];
-            cls_out[r] = c;
-            prob_out[r] = if c != 0 && (r == 0 || is_line_start[r] || c != st.argmax[r - 1]) { 1.0 / st.sum_exp[r] } else { 0.0 };
-        }
+        st.write_output(rm, is_line_start, cls_out, prob_out);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use avx2::apply_act_avx2;
+pub(super) use avx2::apply_act_avx2;
 
 // ---------- Unified 4-lane SIMD Backend (`aarch64` NEON + `wasm32` SIMD128) ----------
 
 #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 mod simd4 {
-    use super::{store_scalar, AccTile, Activation, Epilogue, PackedB, MC};
+    use super::{store_scalar, AccTile, Activation, CtcState, Epilogue, KSlice, PackedB, MC, MC_CTC_MAX};
 
     #[cfg(target_arch = "aarch64")]
     mod arch {
@@ -749,7 +797,8 @@ mod simd4 {
         #[inline(always)] pub unsafe fn store(p: *mut f32, v: V4) { unsafe { vst1q_f32(p, v) } }
         #[inline(always)] pub unsafe fn add(a: V4, b: V4) -> V4 { unsafe { vaddq_f32(a, b) } }
         #[inline(always)] pub unsafe fn fma(acc: V4, b: V4, a: V4) -> V4 { unsafe { vfmaq_f32(acc, b, a) } }
-        #[inline(always)] pub unsafe fn max_zero(v: V4, zero: V4) -> V4 { unsafe { vmaxq_f32(v, zero) } }
+        // `vmaxnmq_f32` returns 0.0 for NaN, matching scalar `x.max(0.0)`, x86 `vmaxps`, and wasm `f32x4_pmax`.
+        #[inline(always)] pub unsafe fn max_zero(v: V4, zero: V4) -> V4 { unsafe { vmaxnmq_f32(v, zero) } }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     mod arch {
@@ -764,7 +813,7 @@ mod simd4 {
     }
     use arch::*;
 
-    #[allow(clippy::needless_range_loop)]
+    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
     unsafe fn ukernel_rx<const MR: usize, const NVEC: usize>(a_ptr: *const f32, lda: usize, b_ptr: *const f32, b_stride: usize, k: usize, c_ptr: *mut f32, c_stride: usize, accumulate: bool) {
         let mut acc = [[unsafe { splat(0.0) }; NVEC]; MR];
         if accumulate { for r in 0..MR { for v in 0..NVEC { acc[r][v] = unsafe { load(c_ptr.add(r * c_stride + v * 4)) }; } } }
@@ -789,6 +838,7 @@ mod simd4 {
         for col in (0..nr).step_by(8) { unsafe { ukernel_rx::<MR, 2>(a, lda, b.add(col), nr, k, tile.add(col), nr, accumulate) }; }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn store_epilogue(tile: *const f32, nr: usize, m_len: usize, n0: usize, n_len: usize, out: *mut f32, ldc: usize, epi: Epilogue<'_>) {
         let (full_vecs, zero, is_relu) = (if matches!(epi.act, Activation::None | Activation::Relu) { n_len / 4 } else { 0 }, unsafe { splat(0.0) }, epi.act == Activation::Relu);
         for r in 0..m_len {
@@ -808,7 +858,7 @@ mod simd4 {
         }
     }
 
-    pub(super) unsafe fn gemm_packed_multi_k(slices: &[(*const f32, usize, usize)], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
+    pub(super) unsafe fn gemm_packed_multi_k(slices: &[KSlice], lda: usize, b: &PackedB, c: *mut f32, ldc: usize, m: usize, epi: Epilogue<'_>) {
         let mut tile = std::mem::MaybeUninit::<AccTile>::uninit();
         let (tile_ptr, nr, mut m0) = (tile.as_mut_ptr() as *mut f32, b.panel.nr(), 0usize);
         while m0 < m {
@@ -817,9 +867,9 @@ mod simd4 {
                 let (n0, n_len, mut r) = (pb * nr, (b.n - pb * nr).min(nr), 0usize);
                 while r < m_blk {
                     let (rm, row, mut first) = ((m_blk - r).min(4), m0 + r, true);
-                    for &(a_base, k_off, k_len) in slices {
+                    for &KSlice { a, k_off, k_len } in slices {
                         if k_len > 0 {
-                            let (a_r, bp) = (unsafe { a_base.add(row * lda) }, b.panel_ptr(pb, k_off));
+                            let (a_r, bp) = (unsafe { a.add(row * lda) }, b.panel_ptr(pb, k_off));
                             if rm == 4 { unsafe { ukernel_rows::<4>(nr, a_r, lda, bp, k_len, tile_ptr, !first) }; }
                             else { for dr in 0..rm { unsafe { ukernel_rows::<1>(nr, a_r.add(dr * lda), lda, bp, k_len, tile_ptr.add(dr * nr), !first) }; } }
                             first = false;
@@ -833,21 +883,62 @@ mod simd4 {
             m0 += m_blk;
         }
     }
+
+    /// Panel-outer zero-logit CTC tile for `aarch64` NEON & `wasm32` SIMD128 (streams `w_ctc` once per `MC_CTC` rows).
+    #[inline(never)]
+    pub(super) unsafe fn ctc_tile(a_ptr: *const f32, w_ctc: &PackedB, bias: &[f32], rm: usize, is_line_start: &[bool], cls_out: &mut [u32], prob_out: &mut [f32]) {
+        debug_assert!(rm <= MC_CTC_MAX);
+        let (c_dict, k, mut tile) = (w_ctc.n, w_ctc.k, std::mem::MaybeUninit::<AccTile>::uninit());
+        let tile_ptr = tile.as_mut_ptr() as *mut f32;
+        let mut st = CtcState::new();
+        for pb in 0..c_dict.div_ceil(16) {
+            let (n0, n_len, bp) = (pb * 16, (c_dict - pb * 16).min(16), w_ctc.panel_ptr(pb, 0));
+            let mut r = 0usize;
+            while r < rm {
+                let r_len = (rm - r).min(4);
+                let a_r = unsafe { a_ptr.add(r * k) };
+                if r_len == 4 { unsafe { ukernel_rows::<4>(16, a_r, k, bp, k, tile_ptr, false) }; }
+                else { for dr in 0..r_len { unsafe { ukernel_rows::<1>(16, a_r.add(dr * k), k, bp, k, tile_ptr.add(dr * 16), false) }; } }
+                for dr in 0..r_len {
+                    let (i, row) = (r + dr, unsafe { std::slice::from_raw_parts(tile_ptr.add(dr * 16), n_len) });
+                    let (mut panel_max, mut panel_arg) = (f32::NEG_INFINITY, 0u32);
+                    let mut vals = [0.0f32; 16];
+                    for l in 0..n_len {
+                        let v = row[l] + bias[n0 + l];
+                        vals[l] = v;
+                        if v > panel_max { (panel_max, panel_arg) = (v, (n0 + l) as u32); }
+                    }
+                    if panel_max <= st.thresh[i] { continue; }
+                    if panel_max > st.max[i] {
+                        if st.sum_exp[i] > 0.0 { st.sum_exp[i] *= (st.max[i] - panel_max).exp(); }
+                        (st.max[i], st.thresh[i], st.argmax[i]) = (panel_max, panel_max - 24.0, panel_arg);
+                    }
+                    let m = st.max[i];
+                    let mut acc = 0.0f32;
+                    for &v in &vals[..n_len] { acc += (v - m).exp(); }
+                    st.sum_exp[i] += acc;
+                }
+                r += r_len;
+            }
+        }
+        st.write_output(rm, is_line_start, cls_out, prob_out);
+    }
 }
 
 // ---------- Zero-Logit Page-Wide Blocked CTC GEMM + Online Softmax ----------
 
 /// Compute greedy CTC `(class, prob)` across ALL timesteps of a page in ONE page-wide GEMM:
 /// processes up to `MC_CTC = 96` rows per parallel task with zero logit buffer allocation.
-pub(crate) fn ctc_argmax_cond_softmax(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ctc_argmax_cond_softmax(
     pool: &EnginePool, hidden: &[f32], w_ctc: &PackedB, bias: &[f32], total_t: usize,
     is_line_start: &[bool], out_classes: &mut [u32], out_probs: &mut [f32],
     scratch: &mut [ThreadScratch], cancel: &crate::CancelToken,
 ) {
     if total_t == 0 { return; }
     let (c_dict, nt) = (w_ctc.n, pool.num_threads());
-    debug_assert!(w_ctc.panel == PanelWidth::N16 && bias.len() == c_dict && out_classes.len() == total_t && out_probs.len() == total_t);
-    #[cfg(target_arch = "x86_64")] let use_avx2 = has_avx2_fma();
+    assert!(w_ctc.panel == PanelWidth::N16 && w_ctc.k > 0 && hidden.len() >= total_t * w_ctc.k);
+    assert!(bias.len() == c_dict && is_line_start.len() == total_t && out_classes.len() == total_t && out_probs.len() == total_t);
     let mc_ctc = if total_t >= nt * MC_CTC_MAX { MC_CTC_MAX } else { (total_t.div_ceil(nt).div_ceil(6) * 6).clamp(6, MC_CTC_MAX) };
     let (cls_addr, prob_addr) = (out_classes.as_mut_ptr() as usize, out_probs.as_mut_ptr() as usize);
     pool.par_for_with(scratch, total_t.div_ceil(mc_ctc), |sc, ti| {
@@ -855,22 +946,32 @@ pub(crate) fn ctc_argmax_cond_softmax(
         let (m0, rm) = (ti * mc_ctc, (total_t - ti * mc_ctc).min(mc_ctc));
         let (a_ptr, starts) = (hidden[m0 * w_ctc.k..].as_ptr(), &is_line_start[m0..m0 + rm]);
         let (cls_out, prob_out) = unsafe { (std::slice::from_raw_parts_mut((cls_addr as *mut u32).add(m0), rm), std::slice::from_raw_parts_mut((prob_addr as *mut f32).add(m0), rm)) };
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 { unsafe { avx2::ctc_tile(a_ptr, w_ctc, bias, rm, starts, cls_out, prob_out) }; return; }
-        sc.buf_a.ensure_len(c_dict);
-        unsafe { ctc_tile_scalar(a_ptr, w_ctc, bias, rm, sc.buf_a.as_mut_ptr(), starts, cls_out, prob_out) };
+        #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = sc;
+            unsafe { simd4::ctc_tile(a_ptr, w_ctc, bias, rm, starts, cls_out, prob_out) };
+        }
+        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2_fma() { unsafe { avx2::ctc_tile(a_ptr, w_ctc, bias, rm, starts, cls_out, prob_out) }; return; }
+            unsafe { ctc_tile_scalar(a_ptr, w_ctc, bias, rm, sc.buf_a.acquire(c_dict).as_mut_ptr(), starts, cls_out, prob_out) };
+        }
     });
 }
 
-/// Portable scalar oracle for CTC tile decoding (uses only a single `[C_dict]` row buffer).
+/// Portable scalar oracle & non-SIMD fallback for CTC tile decoding (uses only a single `[C_dict]` row buffer).
+#[cfg(any(test, not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))))]
 #[inline(never)]
-pub(crate) unsafe fn ctc_tile_scalar(
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn ctc_tile_scalar(
     a_ptr: *const f32, w_ctc: &PackedB, bias: &[f32], rm: usize, row_buf: *mut f32,
     is_line_start: &[bool], cls_out: &mut [u32], prob_out: &mut [f32],
 ) {
     let (c_dict, k) = (w_ctc.n, w_ctc.k);
     for r in 0..rm {
-        unsafe { gemm_packed_tile(a_ptr.add(r * k), k, w_ctc, row_buf, c_dict, 1, Epilogue::bias_act(Some(bias), Activation::None)) };
+        let sl = [KSlice { a: unsafe { a_ptr.add(r * k) }, k_off: 0, k_len: k }];
+        unsafe { gemm_packed_multi_k_scalar(&sl, k, w_ctc, row_buf, c_dict, 1, Epilogue::bias_act(Some(bias), Activation::None)) };
         let row = unsafe { std::slice::from_raw_parts(row_buf, c_dict) };
         let (best_c, best_v) = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a });
         cls_out[r] = best_c as u32;

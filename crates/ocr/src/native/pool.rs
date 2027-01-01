@@ -1,4 +1,4 @@
-//! Unified physical-core thread pool, 64-byte aligned buffers, and reusable inference arenas.
+//! Unified physical-core thread pool, 64-byte aligned buffers, and reusable per-thread scratch.
 //! On `wasm32`, `EnginePool` runs synchronously on the calling thread.
 
 use std::alloc::{self, Layout};
@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 // ---------- 64-byte aligned f32 buffer ----------
 
 /// Owned 64-byte-aligned `f32` buffer using `alloc_zeroed` so large fresh tensors stay demand-paged.
-pub(crate) struct AlignedBuf { ptr: NonNull<f32>, len: usize, cap: usize }
+pub(super) struct AlignedBuf { ptr: NonNull<f32>, len: usize, cap: usize }
 unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 impl Default for AlignedBuf { fn default() -> Self { Self::new() } }
@@ -15,9 +15,14 @@ impl Default for AlignedBuf { fn default() -> Self { Self::new() } }
 impl AlignedBuf {
     pub fn new() -> Self { Self { ptr: NonNull::dangling(), len: 0, cap: 0 } }
     #[inline(never)] pub fn zeroed(len: usize) -> Self { let mut b = Self::new(); b.ensure_len(len); b }
-    #[inline(never)] pub fn from_slice(src: &[f32]) -> Self { let mut b = Self::zeroed(src.len()); b.as_mut_slice().copy_from_slice(src); b }
+    #[inline(never)] pub fn from_slice(src: &[f32]) -> Self { let mut b = Self::new(); b.acquire(src.len()).copy_from_slice(src); b }
     #[inline(never)] pub fn from_opt_slice(src: Option<&[f32]>, n: usize) -> Self { src.map_or_else(|| Self::zeroed(n), Self::from_slice) }
+
+    /// Ensure capacity for `len` floats and set active length (contents are not preserved on growth).
     #[inline] pub fn ensure_len(&mut self, len: usize) { if len > self.cap { self.grow(len); } self.len = len; }
+    /// Ensure capacity for `len` floats and return the active mutable slice.
+    #[inline] pub fn acquire(&mut self, len: usize) -> &mut [f32] { self.ensure_len(len); self.as_mut_slice() }
+
     #[cold] #[inline(never)]
     fn grow(&mut self, len: usize) {
         // Round allocation to 64 B so tail loads stay in-page without 2x RSS bloat.
@@ -25,11 +30,11 @@ impl AlignedBuf {
         let layout = Layout::from_size_align(bytes.max(64), 64).expect("AlignedBuf layout").pad_to_align();
         let ptr = NonNull::new(unsafe { alloc::alloc_zeroed(layout) as *mut f32 }).unwrap_or_else(|| alloc::handle_alloc_error(layout));
         if self.cap > 0 {
-            if self.len > 0 { unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len) }; }
             unsafe { alloc::dealloc(self.ptr.as_ptr() as *mut u8, Layout::from_size_align_unchecked(self.cap * size_of::<f32>(), 64)) };
         }
         (self.ptr, self.cap) = (ptr, layout.size() / size_of::<f32>());
     }
+
     #[inline(never)] pub fn shrink_if_gt(&mut self, max_floats: usize) { if self.cap > max_floats { *self = Self::new(); } }
     #[inline] pub fn as_ptr(&self) -> *const f32 { self.ptr.as_ptr() }
     #[inline] pub fn as_mut_ptr(&mut self) -> *mut f32 { self.ptr.as_ptr() }
@@ -53,9 +58,10 @@ pub(crate) fn physical_cores() -> usize {
     #[cfg(target_os = "android")] { 2 }
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     {
+        let avail = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         #[cfg(target_os = "linux")]
-        if let Some(n) = linux_physical_cores() { return n.clamp(1, 16); }
-        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 16))
+        if let Some(n) = linux_physical_cores() { return n.min(avail).clamp(1, 16); }
+        avail.clamp(1, 16)
     }
 }
 
@@ -75,36 +81,43 @@ fn linux_physical_cores() -> Option<usize> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, LockResult, Mutex, Weak};
+    use std::sync::{Arc, Condvar, LockResult, Mutex};
     use std::thread::JoinHandle;
 
     thread_local! {
         static IN_POOL: Cell<bool> = const { Cell::new(false) };
-        static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) };
-        static PREVIOUS: Cell<Option<Binding>> = const { Cell::new(None) };
     }
     #[inline] fn unpoison<T>(r: LockResult<T>) -> T { r.unwrap_or_else(|e| e.into_inner()) }
 
-    // Reuse a pool for preprocessing only if this caller last ran the very same engine.
-    struct Binding { engine: Weak<dyn crate::Engine>, pool: Weak<EnginePool> }
-    pub(crate) struct Scope(Option<Binding>);
-    impl Drop for Scope { fn drop(&mut self) { PREVIOUS.set(CURRENT.replace(self.0.take())); } }
-
-    #[inline(never)]
-    pub(crate) fn enter(engine: &Arc<dyn crate::Engine>) -> Scope {
-        let engine = Arc::downgrade(engine);
-        let b = PREVIOUS.take().filter(|b| b.engine.ptr_eq(&engine)).unwrap_or(Binding { engine, pool: Weak::new() });
-        Scope(CURRENT.replace(Some(b)))
+    struct Job {
+        func: fn(*const (), *mut u8, usize, usize),
+        data: *const (),
+        scratch: *mut u8,
+        next_task: AtomicUsize,
+        num_tasks: usize,
+        panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     }
-    #[inline(never)] pub(crate) fn register_active_pool(pool: &Arc<EnginePool>) { CURRENT.with_borrow_mut(|c| { if let Some(b) = c { b.pool = Arc::downgrade(pool); } }); }
-    #[inline(never)] pub(crate) fn active_pool() -> Option<Arc<EnginePool>> { CURRENT.with_borrow(|c| c.as_ref()?.pool.upgrade()) }
 
-    struct Job { func: fn(*const (), *mut super::ThreadScratch, usize, usize), data: *const (), scratch: *mut super::ThreadScratch, next_task: AtomicUsize, num_tasks: usize, active_workers: AtomicUsize, panic: Mutex<Option<Box<dyn std::any::Any + Send>>> }
     #[derive(Default)]
-    struct SharedPool { epoch: AtomicUsize, parked: AtomicUsize, job: AtomicPtr<Job>, shutdown: AtomicBool, wake_lock: Mutex<()>, wake_cv: Condvar }
-    pub(crate) struct EnginePool { shared: Arc<SharedPool>, dispatch_lock: Mutex<()>, workers: Vec<JoinHandle<()>> }
+    struct SharedPool {
+        epoch: AtomicUsize,
+        parked: AtomicUsize,
+        /// Lives on the heap-allocated `SharedPool` (outliving every worker) so the final worker's
+        /// `Release` decrement never holds a live reference into the caller's stack-allocated `Job`.
+        active_workers: AtomicUsize,
+        job: AtomicPtr<Job>,
+        shutdown: AtomicBool,
+        wake_lock: Mutex<()>,
+        wake_cv: Condvar,
+    }
+
+    pub(crate) struct EnginePool {
+        shared: Arc<SharedPool>,
+        dispatch_lock: Mutex<()>,
+        workers: Vec<JoinHandle<()>>,
+    }
 
     impl EnginePool {
         #[inline(never)]
@@ -122,31 +135,32 @@ mod imp {
 
     // Type-erased core avoids monomorphizing mutex/condvar/spin/panic/fallback loops per closure.
     #[inline(never)]
-    pub(super) fn par_dispatch(pool: Option<&EnginePool>, scratch: Option<&mut [super::ThreadScratch]>, tasks: usize, blocking: bool, func: fn(*const (), *mut super::ThreadScratch, usize, usize), data: *const ()) {
-        let sc = match scratch {
-            Some(s) => { assert!(s.len() >= pool.map_or(usize::from(tasks > 0), EnginePool::num_threads)); s.as_mut_ptr() }
-            None => std::ptr::null_mut(),
-        };
+    pub(super) fn par_dispatch(
+        pool: Option<&EnginePool>, scratch: *mut u8, scratch_len: usize, tasks: usize, blocking: bool,
+        func: fn(*const (), *mut u8, usize, usize), data: *const (),
+    ) {
+        if !scratch.is_null() { assert!(scratch_len >= pool.map_or(usize::from(tasks > 0), EnginePool::num_threads)); }
         // Each participant makes one final claim past the end, including on cancellation.
         if let Some(p) = pool
             && tasks > 1 && p.num_threads() > 1 && tasks <= usize::MAX - p.num_threads() && !IN_POOL.with(Cell::get)
             && let Some(guard) = if blocking { Some(unpoison(p.dispatch_lock.lock())) } else { p.dispatch_lock.try_lock().ok() }
         {
             let prev = IN_POOL.with(|c| c.replace(true));
-            let job = Job { func, data, scratch: sc, next_task: AtomicUsize::new(0), num_tasks: tasks, active_workers: AtomicUsize::new(p.workers.len()), panic: Mutex::new(None) };
+            let job = Job { func, data, scratch, next_task: AtomicUsize::new(0), num_tasks: tasks, panic: Mutex::new(None) };
+            p.shared.active_workers.store(p.workers.len(), Ordering::Relaxed);
             p.shared.job.store(std::ptr::from_ref(&job).cast_mut(), Ordering::Release);
             p.shared.epoch.fetch_add(1, Ordering::SeqCst);
             // Lock-free Dekker fast path: skip mutex/futex when all workers are spinning.
             if p.shared.parked.load(Ordering::SeqCst) > 0 { let _g = unpoison(p.shared.wake_lock.lock()); p.shared.wake_cv.notify_all(); }
             run_tasks(0, &job);
-            while job.active_workers.load(Ordering::Acquire) != 0 { std::hint::spin_loop(); }
+            while p.shared.active_workers.load(Ordering::Acquire) != 0 { std::hint::spin_loop(); }
             p.shared.job.store(std::ptr::null_mut(), Ordering::Release);
             IN_POOL.with(|c| c.set(prev));
             drop(guard);
             if let Some(payload) = unpoison(job.panic.into_inner()) { std::panic::resume_unwind(payload); }
             return;
         }
-        for i in 0..tasks { func(data, sc, 0, i); }
+        for i in 0..tasks { func(data, scratch, 0, i); }
     }
 
     fn run_tasks(tid: usize, job: &Job) {
@@ -180,7 +194,11 @@ mod imp {
             seen = cur;
             if shared.shutdown.load(Ordering::Acquire) { break; }
             let ptr = shared.job.load(Ordering::Acquire);
-            if !ptr.is_null() { run_tasks(tid, unsafe { &*ptr }); unsafe { &*ptr }.active_workers.fetch_sub(1, Ordering::Release); }
+            if !ptr.is_null() {
+                run_tasks(tid, unsafe { &*ptr });
+                // `&Job` is dead before signaling completion on heap-owned `shared.active_workers`.
+                shared.active_workers.fetch_sub(1, Ordering::Release);
+            }
         }
     }
 
@@ -195,77 +213,56 @@ mod imp {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use imp::*;
+#[cfg(not(target_arch = "wasm32"))] pub(crate) use imp::EnginePool;
+#[cfg(not(target_arch = "wasm32"))] use imp::par_dispatch;
 #[cfg(target_arch = "wasm32")] pub(crate) struct EnginePool;
 #[cfg(target_arch = "wasm32")] impl EnginePool { pub fn new(_: usize) -> Self { Self } #[inline] pub fn num_threads(&self) -> usize { 1 } }
 #[cfg(target_arch = "wasm32")] #[inline(never)]
-fn par_dispatch(_: Option<&EnginePool>, scratch: Option<&mut [ThreadScratch]>, tasks: usize, _: bool, func: fn(*const (), *mut ThreadScratch, usize, usize), data: *const ()) {
-    let sc = scratch.map_or(std::ptr::null_mut(), |s| { assert!(s.len() >= usize::from(tasks > 0)); s.as_mut_ptr() });
-    for i in 0..tasks { func(data, sc, 0, i); }
+fn par_dispatch(_: Option<&EnginePool>, scratch: *mut u8, scratch_len: usize, tasks: usize, _: bool, func: fn(*const (), *mut u8, usize, usize), data: *const ()) {
+    if !scratch.is_null() { assert!(scratch_len >= usize::from(tasks > 0)); }
+    for i in 0..tasks { func(data, scratch, 0, i); }
 }
 
 #[inline]
 fn dispatch_fn<F: Fn(usize, usize) + Sync>(pool: Option<&EnginePool>, tasks: usize, blocking: bool, f: F) {
-    fn call<F: Fn(usize, usize) + Sync>(d: *const (), _: *mut ThreadScratch, tid: usize, t: usize) { unsafe { (&*(d as *const F))(tid, t) }; }
-    par_dispatch(pool, None, tasks, blocking, call::<F>, std::ptr::from_ref(&f).cast());
+    fn call<F: Fn(usize, usize) + Sync>(d: *const (), _: *mut u8, tid: usize, t: usize) { unsafe { (&*(d as *const F))(tid, t) }; }
+    par_dispatch(pool, std::ptr::null_mut(), 0, tasks, blocking, call::<F>, std::ptr::from_ref(&f).cast());
+}
+
+#[inline]
+fn dispatch_with<S: Send, F: Fn(&mut S, usize) + Sync>(pool: Option<&EnginePool>, scratch: &mut [S], tasks: usize, blocking: bool, f: F) {
+    fn call<S, F: Fn(&mut S, usize) + Sync>(d: *const (), sc: *mut u8, tid: usize, t: usize) {
+        unsafe { (&*(d as *const F))(&mut *(sc as *mut S).add(tid), t) };
+    }
+    par_dispatch(pool, scratch.as_mut_ptr().cast(), scratch.len(), tasks, blocking, call::<S, F>, std::ptr::from_ref(&f).cast());
 }
 
 impl EnginePool {
     #[inline] pub fn par_for<F: Fn(usize, usize) + Sync>(&self, tasks: usize, f: F) { dispatch_fn(Some(self), tasks, true, f); }
     #[cfg(not(target_arch = "wasm32"))]
     #[inline] pub fn try_par_for<F: Fn(usize, usize) + Sync>(&self, tasks: usize, f: F) { dispatch_fn(Some(self), tasks, false, f); }
-    #[inline] pub fn par_for_with<F: Fn(&mut ThreadScratch, usize) + Sync>(&self, scratch: &mut [ThreadScratch], tasks: usize, f: F) { par_or_single_with(Some(self), scratch, tasks, f); }
+    #[inline] pub fn par_for_with<S: Send, F: Fn(&mut S, usize) + Sync>(&self, scratch: &mut [S], tasks: usize, f: F) { dispatch_with(Some(self), scratch, tasks, true, f); }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] pub fn try_par_for_with<S: Send, F: Fn(&mut S, usize) + Sync>(&self, scratch: &mut [S], tasks: usize, f: F) { dispatch_with(Some(self), scratch, tasks, false, f); }
 }
 
 #[inline] pub(crate) fn par_or_single<F: Fn(usize, usize) + Sync>(pool: Option<&EnginePool>, tasks: usize, f: F) { dispatch_fn(pool, tasks, true, f); }
-#[inline]
-pub(crate) fn par_or_single_with<F: Fn(&mut ThreadScratch, usize) + Sync>(pool: Option<&EnginePool>, scratch: &mut [ThreadScratch], tasks: usize, f: F) {
-    fn call<F: Fn(&mut ThreadScratch, usize) + Sync>(d: *const (), sc: *mut ThreadScratch, tid: usize, t: usize) { unsafe { (&*(d as *const F))(&mut *sc.add(tid), t) }; }
-    par_dispatch(pool, Some(scratch), tasks, true, call::<F>, std::ptr::from_ref(&f).cast());
-}
+#[inline] pub(super) fn par_or_single_with<S: Send, F: Fn(&mut S, usize) + Sync>(pool: Option<&EnginePool>, scratch: &mut [S], tasks: usize, f: F) { dispatch_with(pool, scratch, tasks, true, f); }
 
-// ---------- Reusable inference arenas ----------
+// ---------- Shared Per-Thread Scratch ----------
 
-fn ensure_vec<T: Default>(v: &mut Vec<T>, n: usize) { if v.len() < n { v.resize_with(n, T::default); } }
+pub(super) fn ensure_vec<T: Default>(v: &mut Vec<T>, n: usize) { if v.len() < n { v.resize_with(n, T::default); } }
 
 #[derive(Default)]
-pub(crate) struct ThreadScratch { pub buf_a: AlignedBuf, pub buf_b: AlignedBuf, pub buf_c: AlignedBuf, pub buf_d: AlignedBuf, pub gap: Vec<f32>, pub row_sum: Vec<[u32; 4]> }
+pub(super) struct ThreadScratch {
+    pub buf_a: AlignedBuf, pub buf_b: AlignedBuf, pub buf_c: AlignedBuf, pub buf_d: AlignedBuf,
+    pub gap: Vec<f32>, pub row_sum: Vec<[u32; 4]>,
+}
+
 impl ThreadScratch {
     #[inline(never)]
     pub fn trim(&mut self, max_cap: usize) {
         for b in [&mut self.buf_a, &mut self.buf_b, &mut self.buf_c, &mut self.buf_d] { b.shrink_if_gt(max_cap); }
         if self.row_sum.capacity() > 8192 { self.row_sum = Vec::new(); }
-    }
-}
-
-/// Reusable workspace for one detector invocation (`p[3..1]` = taps/pan5..3, `a` = scratch/pan2, `p[0]` = tap0/prob).
-#[derive(Default)]
-pub(crate) struct DetArena {
-    pub a: AlignedBuf, pub b: AlignedBuf, pub p: [AlignedBuf; 4],
-    pub scaled_lat: crate::native::gemm::PackedB, pub scaled_pw: crate::native::gemm::PackedB,
-    pub active: Vec<u8>, pub scratch: Vec<ThreadScratch>,
-}
-impl DetArena {
-    pub fn ensure_scratch(&mut self, n: usize) { ensure_vec(&mut self.scratch, n); }
-    #[inline(never)]
-    pub fn trim_outliers(&mut self) {
-        const MAX_STAGE: [usize; 4] = [11_000_000, 5_500_000, 2_750_000, 1_375_000];
-        self.a.shrink_if_gt(MAX_STAGE[0]); self.b.shrink_if_gt(MAX_STAGE[0]);
-        for (buf, max_f) in self.p.iter_mut().zip(MAX_STAGE) { buf.shrink_if_gt(max_f); }
-        for s in &mut self.scratch { s.trim(524_288); }
-    }
-}
-
-#[derive(Default)] pub(crate) struct LineBufs { pub a: AlignedBuf, pub b: AlignedBuf, pub c: AlignedBuf }
-
-#[derive(Default)] pub(crate) struct RecArena { pub hidden_page: AlignedBuf, pub scratch: Vec<ThreadScratch>, pub line_bufs: Vec<LineBufs> }
-impl RecArena {
-    pub fn ensure_scratch(&mut self, n: usize) { ensure_vec(&mut self.scratch, n); ensure_vec(&mut self.line_bufs, n); }
-    #[inline(never)]
-    pub fn trim_outliers(&mut self) {
-        const MAX_LINE: usize = 1_048_576; // 4 MiB
-        self.hidden_page.shrink_if_gt(MAX_LINE);
-        for s in &mut self.scratch { s.trim(524_288); }
-        for lb in &mut self.line_bufs { for b in [&mut lb.a, &mut lb.b, &mut lb.c] { b.shrink_if_gt(MAX_LINE); } }
     }
 }

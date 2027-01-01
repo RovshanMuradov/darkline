@@ -3,7 +3,9 @@
 
 use crate::engine::RawLine;
 use crate::image::GrayImage;
+use crate::simd_img::GrayRowSampler;
 use crate::types::{is_cjk, is_rtl, Direction, Line, Point, Quad, Word};
+use crate::WorkPool;
 
 struct WorkWord {
     text: String,
@@ -40,24 +42,9 @@ struct SnapScratch { crop: Vec<u8>, rays: Vec<f32>, row_ink: Vec<usize>, col_ink
 
 /// Turn engine lines into finished lines: drop low-confidence words and
 /// junk, snap boxes to ink, compute text, ranges and direction.
-pub(crate) fn finish_lines(raw: Vec<RawLine>, gray: Option<&GrayImage>, min_conf: f32) -> Vec<Line> {
+pub(crate) fn finish_lines_in(raw: Vec<RawLine>, gray: Option<&GrayImage>, min_conf: f32, pool: WorkPool<'_>) -> Vec<Line> {
     let gray = gray.filter(|g| g.valid_dimensions());
-    #[cfg(all(feature = "paddle", not(target_arch = "wasm32")))]
-    if raw.len() > 4 && let Some(pool) = crate::native::pool::active_pool() && pool.num_threads() > 1 {
-        let mut raw_slots: Vec<Option<RawLine>> = raw.into_iter().map(Some).collect();
-        let mut out_slots: Vec<Option<Line>> = (0..raw_slots.len()).map(|_| None).collect();
-        let mut scratches: Vec<SnapScratch> = (0..pool.num_threads()).map(|_| SnapScratch::default()).collect();
-        let (ra, oa, sa) = (raw_slots.as_mut_ptr() as usize, out_slots.as_mut_ptr() as usize, scratches.as_mut_ptr() as usize);
-        pool.try_par_for(raw_slots.len(), |tid, i| {
-            // SAFETY: `i` is unique in `0..n` and `tid` is unique per concurrent thread in `0..nt`.
-            let line = unsafe { (*(ra as *mut Option<RawLine>).add(i)).take().unwrap() };
-            let sc = unsafe { &mut *(sa as *mut SnapScratch).add(tid) };
-            unsafe { *(oa as *mut Option<Line>).add(i) = finish_line(line, gray, min_conf, sc) };
-        });
-        return out_slots.into_iter().flatten().collect();
-    }
-    let mut scratch = SnapScratch::default();
-    raw.into_iter().filter_map(|l| finish_line(l, gray, min_conf, &mut scratch)).collect()
+    pool.try_par_filter_map_with(raw, 4, |line, sc: &mut SnapScratch| finish_line(line, gray, min_conf, sc))
 }
 
 fn is_axis_aligned(q: &Quad) -> bool {
@@ -249,13 +236,6 @@ fn otsu(hist: &[u32; 256], total: u32) -> (u8, f32) {
     (best_t, sep)
 }
 
-#[cold] #[inline(never)]
-fn sample_gray_row_clamped(gray: &GrayImage, rays: [&[f32]; 4], t: f32, row: &mut [u8]) {
-    for (x, out) in row.iter_mut().enumerate() {
-        *out = gray.sample(rays[0][x] + rays[2][x] * t, rays[1][x] + rays[3][x] * t).round().clamp(0.0, 255.0) as u8;
-    }
-}
-
 /// Snap the line and its words to the glyphs. Returns the adjusted line quad
 /// (words' s0/s1 are updated in place, relative to it).
 #[inline(never)]
@@ -282,11 +262,7 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
         let (top, bot) = (ext.0[0].lerp(ext.0[1], s), ext.0[3].lerp(ext.0[2], s));
         (top_x[x], top_y[x], dx[x], dy[x]) = (top.x, top.y, bot.x - top.x, bot.y - top.y);
     }
-    let (max_ix, max_iy) = (gray.width as f32 - 1.501, gray.height as f32 - 1.501);
-    // AVX2 uses signed 32-bit offsets; keep f32 interpolation inside the spare edge pixel.
-    let interior = gray.data.len() <= i32::MAX as usize
-        && (2..=1 << 20).contains(&gray.width) && (2..=1 << 20).contains(&gray.height)
-        && ext.0.iter().all(|p| p.x >= 0.501 && p.x <= max_ix && p.y >= 0.501 && p.y <= max_iy);
+    let sampler = GrayRowSampler::new(gray, &ext);
 
     // Threshold on the core band only, so neighbouring lines do not skew it.
     let core0 = (ch as f32 * pad_t / (1.0 + 2.0 * pad_t)) as usize;
@@ -296,8 +272,7 @@ fn snap_to_ink(gray: &GrayImage, q: &Quad, words: &mut [WorkWord], cjk: bool, sc
     let rays: [&[f32]; 4] = [&*top_x, &*top_y, &*dx, &*dy];
     for y in 0..ch {
         let (t, row) = ((y as f32 + 0.5) / ch_f, &mut sc.crop[y * cw..(y + 1) * cw]);
-        if interior { crate::simd_img::sample_gray_row_interior(&gray.data, gray.width as usize, rays, t, row); }
-        else { sample_gray_row_clamped(gray, rays, t, row); }
+        sampler.sample_row(rays, t, row);
         if (core0..core1).contains(&y) {
             let (chunks, rem) = row.as_chunks::<4>();
             for &[a, b, c, d] in chunks { h0[a as usize] += 1; h1[b as usize] += 1; h2[c as usize] += 1; h3[d as usize] += 1; }
