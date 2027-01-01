@@ -13,7 +13,7 @@ use super::conv::{
     InGrid, OutRow,
 };
 use super::gemm::{gemm_packed, Activation, Output, PackedB, PackedBScratch, PanelWidth};
-use super::onnx::parse_onnx;
+use super::onnx::{parse_onnx, Broadcast};
 use super::pool::{ensure_vec, AlignedBuf, EnginePool, ThreadScratch};
 use crate::{ImageRef, OcrError};
 
@@ -128,9 +128,12 @@ fn match_ct2x2<'a>(c: &Cursor<'a>, inp: &str, ic: usize, oc: usize) -> Option<(&
 #[inline(never)]
 fn match_resize_nearest<'a>(c: &Cursor<'a>, inp: &str, scale: f32) -> Option<&'a str> {
     let n = c.next_op("Resize")?;
-    (n.inputs.len() >= 3 && n.inputs[0] == inp && n.attr_s("mode") == Some("nearest")
+    let roi_ok = n.inputs[1].is_empty() || c.graph.initializers.get(n.inputs[1]).is_some_and(|t| t.dims == [0]);
+    (n.inputs.len() == 3 && n.inputs[0] == inp && roi_ok && n.attr_s("mode") == Some("nearest")
         && n.attr_s("coordinate_transformation_mode") == Some("asymmetric")
-        && n.attr_s("nearest_mode") == Some("floor") && c.init_f32(n.inputs[2])?.1 == [1.0, 1.0, scale, scale])
+        && n.attr_s("nearest_mode") == Some("floor")
+        && n.attr_i("exclude_outside").unwrap_or(0) == 0 && n.attr_i("antialias").unwrap_or(0) == 0
+        && c.init_f32_1d(n.inputs[2], 4)? == [1.0, 1.0, scale, scale])
     .then_some(n.output)
 }
 
@@ -195,9 +198,9 @@ pub(crate) fn try_load_det(onnx_bytes: &[u8]) -> Option<NativeDetModel> {
     if !hc_raw.is_dense(3, 1, 4 * c_head) || hc_raw.oc != c_head { return None; }
     let (hc_relu, head_conv) = (c.unary("Relu", hc_raw.out_name)?, hc_raw.into_dense());
     let (ct1_out, ct1_w) = match_ct2x2(&c, hc_relu, c_head, c_head)?;
-    let (ct1_add, ct1_b) = c.binary_init_f32("Add", ct1_out, c_head)?;
+    let (ct1_add, ct1_b) = c.binary_init_f32("Add", ct1_out, Broadcast::NchwChannel(c_head))?;
     let (ct2_out, ct2_w) = match_ct2x2(&c, c.unary("Relu", ct1_add)?, c_head, 1)?;
-    let (ct2_add, ct2_b) = c.binary_scalar("Add", ct2_out)?;
+    let (ct2_add, ct2_b) = c.binary_scalar("Add", ct2_out, 4)?;
     if c.unary("Sigmoid", ct2_add)? != graph.output || !c.is_eof() { return None; }
     let [b0, b1, b2, b3] = blocks;
     let [l0, l1, l2, l3] = laterals;

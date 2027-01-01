@@ -349,13 +349,13 @@ impl Ocr {
     /// for Vision) and the options. For caches of results.
     pub fn fingerprint(&self, options: &OcrOptions) -> Result<String, OcrError> {
         let e = self.pick(options)?;
-        Ok(format!("{}/{}|{}|{}", env!("CARGO_PKG_VERSION"), e.name_for(options), e.version(), serde_json::to_string(options).unwrap_or_default()))
+        Ok(hash::result_fingerprint(&e.name_for(options), &e.version(), options))
     }
 
     /// Cache key for this request with the engine it would use.
     pub fn cache_key(&self, req: &OcrRequest<'_>) -> Result<String, OcrError> {
-        let e = self.pick(&req.options)?;
-        Ok(cache_key(&image_hash(&req.image), &req.options, &e.name_for(&req.options)))
+        let fp = self.fingerprint(&req.options)?;
+        Ok(hash::cache_key_from_fingerprint(&image_hash(&req.image), &fp))
     }
 
     pub fn recognize(&self, req: &OcrRequest<'_>) -> Result<TextLayer, OcrError> {

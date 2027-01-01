@@ -10,7 +10,7 @@ use super::conv::{
 };
 use super::gemm::{gemm_packed_tile, Activation, Epilogue, PackedB, PanelWidth};
 use super::math::hardsigmoid_scalar;
-use super::onnx::{Graph, Node};
+use super::onnx::{Broadcast, Graph, Node};
 use super::pool::{AlignedBuf, EnginePool, ThreadScratch};
 use crate::image::ResizePlan;
 
@@ -252,8 +252,8 @@ impl<'a> Cursor<'a> {
     }
     pub fn try_match<T>(&self, f: impl FnOnce(&Self) -> Option<T>) -> Option<T> { let s = self.pos.get(); f(self).or_else(|| { self.pos.set(s); None }) }
     #[inline(never)] pub fn init_f32(&self, name: &str) -> Option<(&'a [usize], &'a [f32])> { let t = self.graph.initializers.get(name)?; Some((&t.dims, t.as_f32()?)) }
-    #[inline(never)] pub fn init_scalar_f32(&self, name: &str) -> Option<f32> { self.graph.initializers.get(name)?.scalar_f32() }
-    #[inline(never)] pub fn init_i64(&self, name: &str) -> Option<&'a [i64]> { self.graph.initializers.get(name)?.as_i64() }
+    #[inline(never)] pub fn init_f32_1d(&self, name: &str, len: usize) -> Option<&'a [f32]> { self.graph.initializers.get(name)?.as_f32_1d(len) }
+    #[inline(never)] pub fn init_i64_1d(&self, name: &str) -> Option<&'a [i64]> { self.graph.initializers.get(name)?.as_i64_1d() }
     #[inline(never)] pub fn unary_node(&self, op: &str, in0: &str) -> Option<&'a Node<'a>> { self.next_op(op).filter(|n| n.inputs.len() == 1 && n.inputs[0] == in0) }
     pub fn unary(&self, op: &str, in0: &str) -> Option<&'a str> { Some(self.unary_node(op, in0)?.output) }
     #[inline(never)] pub fn unary_attr_i(&self, op: &str, in0: &str, attr: &str, val: i64) -> Option<&'a str> { self.unary_node(op, in0).filter(|n| n.attr_i(attr) == Some(val)).map(|n| n.output) }
@@ -267,8 +267,15 @@ impl<'a> Cursor<'a> {
     }
     pub fn binary(&self, op: &str, a: &str, b: &str) -> Option<&'a str> { let (o, x) = self.binary_other(op, a, false)?; (x == b).then_some(o) }
     pub fn comm(&self, op: &str, a: &str, b: &str) -> Option<&'a str> { let (o, x) = self.binary_other(op, a, true)?; (x == b).then_some(o) }
-    pub fn binary_scalar(&self, op: &str, in0: &str) -> Option<(&'a str, f32)> { let (o, x) = self.binary_other(op, in0, false)?; Some((o, self.init_scalar_f32(x)?)) }
-    #[inline(never)] pub fn binary_init_f32(&self, op: &str, in0: &str, len: usize) -> Option<(&'a str, &'a [f32])> { let (o, x) = self.binary_other(op, in0, false)?; let (_, v) = self.init_f32(x)?; (v.len() == len).then_some((o, v)) }
+    #[inline(never)]
+    pub fn binary_init_f32(&self, op: &str, in0: &str, bcast: Broadcast) -> Option<(&'a str, &'a [f32])> {
+        let (o, x) = self.binary_other(op, in0, matches!(op, "Add" | "Mul"))?;
+        Some((o, self.graph.initializers.get(x)?.as_f32_broadcast(bcast)?))
+    }
+    pub fn binary_scalar(&self, op: &str, in0: &str, max_rank: usize) -> Option<(&'a str, f32)> {
+        let (o, v) = self.binary_init_f32(op, in0, Broadcast::Scalar { max_rank })?;
+        Some((o, v[0]))
+    }
     #[inline(never)] pub fn concat(&self, axis: i64, inputs: &[&str]) -> Option<&'a str> { self.next_op("Concat").filter(|n| n.attr_i("axis") == Some(axis) && n.inputs == inputs).map(|n| n.output) }
 }
 
@@ -322,20 +329,19 @@ fn match_conv_inner<'a>(c: &Cursor<'a>, expected_in: &str, allow_squeeze_bn: boo
 
     let (mut w, mut out_name) = (w_slice.to_vec(), n.output);
     let mut bias = if n.inputs.len() >= 3 && !n.inputs[2].is_empty() {
-        let (bd, bs) = c.init_f32(n.inputs[2])?;
-        if bs.len() != oc || bd.iter().product::<usize>() != oc { return None; }
-        Some(bs.to_vec())
+        Some(c.init_f32_1d(n.inputs[2], oc)?.to_vec())
     } else { None };
-    if bias.is_none() && let Some((next_out, bs)) = c.try_match(|c| {
-        let (out, other) = c.binary_other("Add", out_name, false)?;
-        let (bd, bs) = c.init_f32(other)?;
-        (bs.len() == oc && (bd == [1, oc, 1, 1] || bd == [oc])).then_some((out, bs))
-    }) { (bias, out_name) = (Some(bs.to_vec()), next_out); }
+    if bias.is_none() && let Some((next_out, bs)) = c.try_match(|c| c.binary_init_f32("Add", out_name, Broadcast::NchwChannel(oc))) {
+        (bias, out_name) = (Some(bs.to_vec()), next_out);
+    }
 
     let saved = c.pos.get();
     let bn_in = if allow_squeeze_bn { c.try_match(|c| c.unary_attr_ints("Squeeze", out_name, "axes", &[2])).unwrap_or(out_name) } else { out_name };
-    if let Some(bn) = c.try_match(|c| c.next_op("BatchNormalization").filter(|n| n.inputs.len() == 5 && n.inputs[0] == bn_in)) {
-        let (g, b, m, v) = (c.init_f32(bn.inputs[1])?.1, c.init_f32(bn.inputs[2])?.1, c.init_f32(bn.inputs[3])?.1, c.init_f32(bn.inputs[4])?.1);
+    if let Some(bn) = c.try_match(|c| {
+        c.next_op("BatchNormalization")
+            .filter(|n| n.inputs.len() == 5 && n.inputs[0] == bn_in && n.attr_i("training_mode").unwrap_or(0) == 0)
+    }) {
+        let (g, b, m, v) = (c.init_f32_1d(bn.inputs[1], oc)?, c.init_f32_1d(bn.inputs[2], oc)?, c.init_f32_1d(bn.inputs[3], oc)?, c.init_f32_1d(bn.inputs[4], oc)?);
         let (wf, bf) = fold_bn(&w, bias.as_deref(), oc, g, b, m, v, bn.attr_f("epsilon").unwrap_or(1e-5))?;
         (w, bias, out_name) = (wf, Some(bf), bn.output);
     } else { c.pos.set(saved); }
@@ -364,10 +370,10 @@ pub(super) fn match_dw_conv_squeeze_bn<'a>(c: &Cursor<'a>, inp: &str) -> Option<
 
 #[inline(never)]
 pub(super) fn match_gelu<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
-    let (div, d) = c.binary_scalar("Div", inp)?;
-    let (add, a) = c.binary_scalar("Add", c.unary("Erf", div)?)?;
-    let (mul2, other) = c.binary_other("Mul", c.comm("Mul", inp, add)?, true)?;
-    ((d - std::f32::consts::SQRT_2).abs() <= 1e-4 && (a - 1.0).abs() <= 1e-5 && (c.init_scalar_f32(other)? - 0.5).abs() < 1e-5).then_some(mul2)
+    let (div, d) = c.binary_scalar("Div", inp, 4)?;
+    let (add, a) = c.binary_scalar("Add", c.unary("Erf", div)?, 4)?;
+    let (mul2, half) = c.binary_scalar("Mul", c.comm("Mul", inp, add)?, 4)?;
+    ((d - std::f32::consts::SQRT_2).abs() <= 1e-4 && (a - 1.0).abs() <= 1e-5 && (half - 0.5).abs() < 1e-5).then_some(mul2)
 }
 
 #[inline(never)]
@@ -404,6 +410,7 @@ pub(super) fn match_stem_v6<'a>(c: &Cursor<'a>, x_name: &str) -> Option<(StemV6,
     let mp = c.unary_node("MaxPool", r0)?;
     if mp.attr_ints("kernel_shape") != Some(&[2, 2]) || mp.attr_ints("strides") != Some(&[1, 1]) || mp.attr_s("auto_pad") != Some("SAME_UPPER")
         || mp.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] || mp.attr_ints("dilations").unwrap_or(&[1, 1]) != [1, 1]
+        || mp.attr_i("ceil_mode").unwrap_or(0) != 0 || mp.attr_i("storage_order").unwrap_or(0) != 0
     { return None; }
     let (conv3, r3) = match_conv_relu(c, c.concat(1, &[mp.output, r2])?, 3, 2, 2 * c0, Some(c0), 128)?;
     let (conv4, r4) = match_conv_relu(c, r3, 1, 1, c0, None, usize::MAX)?;

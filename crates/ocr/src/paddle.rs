@@ -184,6 +184,19 @@ struct RecMeta {
     rtl: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RecMetaRef<'a> {
+    name: &'a str,
+    chars: &'a [String],
+    rtl: bool,
+}
+
+impl RecMeta {
+    fn as_ref(&self) -> RecMetaRef<'_> {
+        RecMetaRef { name: &self.name, chars: &self.chars, rtl: self.rtl }
+    }
+}
+
 fn parse_rec_meta(yml: &str, languages: &[&str]) -> Result<RecMeta, OcrError> {
     let dict = yaml_char_dict(yml);
     if dict.is_empty() {
@@ -281,6 +294,10 @@ impl Recognizer {
     pub fn load(dir: &Path, languages: &[&str]) -> Result<Self, OcrError> {
         let (onnx, yml) = read_dir(dir)?;
         Self::from_bytes(onnx, &yml, languages)
+    }
+
+    fn meta_ref(&self) -> RecMetaRef<'_> {
+        RecMetaRef { name: &self.name, chars: &self.chars, rtl: self.rtl }
     }
 
     fn into_engine(self) -> EngineRecognizer {
@@ -652,10 +669,15 @@ impl PaddleEngine {
         let (size, sx, sy) = DetSize::for_image(img, max_side)?;
         let regions = match &det.backend {
             EngineBackend::Native(native) => {
-                let pool = self.native_pool();
                 let mut ws_guard = self.det_workspace.lock().unwrap_or_else(|e| e.into_inner());
+                cancel.check()?;
+                let pool = self.native_pool();
                 let ws = &mut *ws_guard;
                 let prob = native.run(pool, img, size, &mut ws.arena);
+                if cancel.is_cancelled() {
+                    ws.trim_outliers();
+                    return Err(OcrError::Cancelled);
+                }
                 let res = db_postprocess_with_buf(prob, size, det.params, Some(pool), &mut ws.active);
                 ws.trim_outliers();
                 res
@@ -693,13 +715,13 @@ impl PaddleEngine {
         match &rec.backend {
             EngineBackend::Native(native) => {
                 let mut arena = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
-                let res = read_lines_native(&rec.meta, native, img, boxes, self.config.rec_batch, self.native_pool(), &mut arena, cancel);
+                let res = read_lines_native(rec.meta.as_ref(), native, img, boxes, self.config.rec_batch, self.native_pool(), &mut arena, cancel);
                 arena.trim_outliers();
                 let mut guard = self.rec_arenas.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() < 2 { guard.push(arena); }
                 res
             }
-            EngineBackend::Rten(model) => read_lines_rten(&rec.meta, model, img, boxes, self.config.rec_batch, self.run_options(), cancel),
+            EngineBackend::Rten(model) => read_lines_rten(rec.meta.as_ref(), model, img, boxes, self.config.rec_batch, self.run_options(), cancel),
         }
     }
 
@@ -1161,7 +1183,7 @@ fn db_postprocess_with_buf(prob: &[f32], size: DetSize, params: DetParams, pool:
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn read_lines_native(meta: &RecMeta, native: &NativeRecModel, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, pool: &EnginePool, arena: &mut RecArena, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+fn read_lines_native(meta: RecMetaRef<'_>, native: &NativeRecModel, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, pool: &EnginePool, arena: &mut RecArena, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     if boxes.is_empty() { return Ok(Vec::new()); }
     cancel.check()?;
     let plan = RecBatchPlan::new(boxes, batch);
@@ -1175,7 +1197,7 @@ fn read_lines_native(meta: &RecMeta, native: &NativeRecModel, img: ImageRef<'_>,
     Ok(out)
 }
 
-fn read_lines_rten(meta: &RecMeta, model: &Model, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
+fn read_lines_rten(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, boxes: &[(Strip, f32)], batch: usize, run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<RawLine>, OcrError> {
     use rayon::prelude::*;
     let plan = RecBatchPlan::new(boxes, batch);
     let chunks = plan.chunk_slices();
@@ -1197,16 +1219,17 @@ pub fn read_lines(rec: &Recognizer, img: ImageRef<'_>, boxes: &[(Strip, f32)], b
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
-    let meta = RecMeta { name: rec.name.clone(), chars: rec.chars.clone(), languages: rec.languages.clone(), rtl: rec.rtl };
+    cancel.check()?;
+    let meta = rec.meta_ref();
     if let StandaloneBackend::Native(native, _) = &rec.backend && run.is_none() {
         let pool = EnginePool::new(crate::native::physical_cores());
         let mut arena = RecArena::default();
-        return read_lines_native(&meta, native, img, boxes, batch, &pool, &mut arena, cancel);
+        return read_lines_native(meta, native, img, boxes, batch, &pool, &mut arena, cancel);
     }
-    read_lines_rten(&meta, rec.backend.rten()?, img, boxes, batch, run, cancel)
+    read_lines_rten(meta, rec.backend.rten()?, img, boxes, batch, run, cancel)
 }
 
-fn read_chunk(meta: &RecMeta, model: &Model, img: ImageRef<'_>, plan: &RecBatchPlan<'_>, chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
+fn read_chunk(meta: RecMetaRef<'_>, model: &Model, img: ImageRef<'_>, plan: &RecBatchPlan<'_>, chunk: &[usize], run: Option<RunOptions>, cancel: &CancelToken) -> Result<Vec<(usize, Option<RawLine>)>, OcrError> {
     use rayon::prelude::*;
     let mut results = Vec::with_capacity(chunk.len());
     {
@@ -1270,7 +1293,7 @@ fn read_chunk(meta: &RecMeta, model: &Model, img: ImageRef<'_>, plan: &RecBatchP
 }
 
 /// Greedy CTC decode from per-timestep `(class, prob)` tokens into words along the line.
-fn decode_line_from(meta: &RecMeta, tokens: impl Iterator<Item = (usize, f32)>, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
+fn decode_line_from(meta: RecMetaRef<'_>, tokens: impl Iterator<Item = (usize, f32)>, clen: usize, step: f32, strip: &Strip) -> Option<RawLine> {
     let mut chars: Vec<(usize, f32, f32)> = Vec::new();
     let mut prev = 0usize;
     for (t, (c, p)) in tokens.enumerate() {
@@ -1283,7 +1306,7 @@ fn decode_line_from(meta: &RecMeta, tokens: impl Iterator<Item = (usize, f32)>, 
 }
 
 #[inline(never)]
-fn finish_decoded_chars(meta: &RecMeta, chars: Vec<(usize, f32, f32)>, clen: usize, strip: &Strip) -> Option<RawLine> {
+fn finish_decoded_chars(meta: RecMetaRef<'_>, chars: Vec<(usize, f32, f32)>, clen: usize, strip: &Strip) -> Option<RawLine> {
     let quad = strip.quad();
     let space = clen - 1;
     // Typical character pitch along the line, for word extents.

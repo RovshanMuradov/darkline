@@ -17,10 +17,42 @@ impl<'a> Node<'a> {
 
 enum TensorData { F32(Vec<f32>), I64(Vec<i64>), I32 }
 pub(super) struct Tensor { pub dims: Vec<usize>, data: TensorData }
+
+/// Expected ONNX multidirectional broadcast layout of a constant `f32` operand against an activation tensor.
+#[derive(Clone, Copy)]
+pub(super) enum Broadcast {
+    /// Rank-preserving scalar (`dims.len() <= max_rank`, every dim `== 1`).
+    Scalar { max_rank: usize },
+    /// Per-channel NCHW `[N, C, H, W]` broadcast along axis 1 (`[1, C, 1, 1]` or `[C, 1, 1]`; scalar when `C == 1`).
+    NchwChannel(usize),
+    /// Last-axis broadcast onto a rank-`rank` tensor `[..., len]` (`[len]`, `[1, len]`, ..., `[1, .., len]`; scalar when `len == 1`).
+    LastAxis { rank: usize, len: usize },
+}
+
+impl Broadcast {
+    pub fn matches_dims(self, dims: &[usize]) -> bool {
+        match self {
+            Broadcast::Scalar { max_rank } => dims.len() <= max_rank && dims.iter().all(|&d| d == 1),
+            Broadcast::NchwChannel(c) => match c {
+                0 => false,
+                1 => dims.len() <= 4 && dims.iter().all(|&d| d == 1),
+                c => dims == [1, c, 1, 1] || dims == [c, 1, 1],
+            },
+            Broadcast::LastAxis { rank, len } => match len {
+                0 => false,
+                _ if dims.len() > rank => false,
+                1 => dims.iter().all(|&d| d == 1),
+                n => dims.last() == Some(&n) && dims[..dims.len() - 1].iter().all(|&d| d == 1),
+            },
+        }
+    }
+}
+
 impl Tensor {
     pub fn as_f32(&self) -> Option<&[f32]> { match &self.data { TensorData::F32(v) => Some(v), _ => None } }
-    pub fn as_i64(&self) -> Option<&[i64]> { match &self.data { TensorData::I64(v) => Some(v), _ => None } }
-    pub fn scalar_f32(&self) -> Option<f32> { let s = self.as_f32()?; (s.len() == 1).then(|| s[0]) }
+    pub fn as_f32_1d(&self, len: usize) -> Option<&[f32]> { let s = self.as_f32()?; (self.dims == [len] && s.len() == len).then_some(s) }
+    pub fn as_f32_broadcast(&self, bcast: Broadcast) -> Option<&[f32]> { let s = self.as_f32()?; bcast.matches_dims(&self.dims).then_some(s) }
+    pub fn as_i64_1d(&self) -> Option<&[i64]> { let s = match &self.data { TensorData::I64(v) => v.as_slice(), _ => return None }; (self.dims == [s.len()]).then_some(s) }
 }
 
 pub(super) struct Graph<'a> { pub input: &'a str, pub output: &'a str, pub nodes: Vec<Node<'a>>, pub initializers: HashMap<&'a str, Tensor> }
@@ -140,7 +172,9 @@ fn parse_tensor(bytes: &[u8]) -> Option<(&str, Tensor)> {
             (4, 2) => { let b = p.bytes()?; if !b.len().is_multiple_of(4) { return None; } float_data.extend(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c))); }
             (5, w @ (0 | 2)) => p.varints(w, &mut |v| { int32_data.push(v as i32); Some(()) })?,
             (7, w @ (0 | 2)) => p.varints(w, &mut |v| { int64_data.push(v as i64); Some(()) })?,
-            (8, 2) => name = p.str()?, (9, 2) => raw_data = Some(p.bytes()?), (_, w) => p.skip(w)?,
+            (8, 2) => name = p.str()?, (9, 2) => raw_data = Some(p.bytes()?),
+            (14, 0) => if p.varint()? != 0 { return None; }, // External tensor data.
+            (_, w) => p.skip(w)?,
         }
         Some(())
     })?;

@@ -14,7 +14,7 @@ use super::conv::{
     Conv2d, ConvAxis, DwWeights, Hw, InGrid, OutRow,
 };
 use super::gemm::{ctc_argmax_cond_softmax, gemm_packed, Activation, Output, PackedB, PanelWidth};
-use super::onnx::parse_onnx;
+use super::onnx::{parse_onnx, Broadcast};
 use super::pool::{ensure_vec, par_or_single, par_or_single_with, AlignedBuf, EnginePool, ThreadScratch};
 use crate::geom::Strip;
 use crate::simd_img::{crop_line_nhwc, REC_H};
@@ -164,45 +164,61 @@ fn match_linear<'a>(c: &Cursor<'a>, inp: &str, exp_k: usize, exp_n: Option<usize
     let mm = c.next_op("MatMul").filter(|n| n.inputs[0] == inp)?;
     let (&[k, n], ws) = c.init_f32(mm.inputs[1])? else { return None };
     if k != exp_k || k > 1024 || n > 65_536 || exp_n.is_some_and(|e| n != e) { return None; }
-    let (out, bs) = c.binary_init_f32("Add", mm.output, n)?;
+    let (out, bs) = c.binary_init_f32("Add", mm.output, Broadcast::LastAxis { rank: 3, len: n })?;
     Some((Linear { w: PackedB::from_matmul_kn(ws, k, n, panel.unwrap_or_else(|| PanelWidth::auto_kn(k, n))), bias: AlignedBuf::from_slice(bs) }, out))
 }
 
 #[inline(never)]
+fn match_reduce_mean_last<'a>(c: &Cursor<'a>, inp: &str) -> Option<&'a str> {
+    c.unary_node("ReduceMean", inp)
+        .filter(|n| n.attr_ints("axes") == Some(&[-1]) && n.attr_i("keepdims").unwrap_or(1) == 1)
+        .map(|n| n.output)
+}
+
+#[inline(never)]
 fn match_layernorm<'a>(c: &Cursor<'a>, inp: &str, d: usize) -> Option<(LayerNorm, &'a str)> {
-    let sub = c.binary("Sub", inp, c.unary_attr_ints("ReduceMean", inp, "axes", &[-1])?)?;
-    let (pow, exp) = c.binary_scalar("Pow", sub)?;
+    let sub = c.binary("Sub", inp, match_reduce_mean_last(c, inp)?)?;
+    let (pow, exp) = c.binary_scalar("Pow", sub, 3)?;
     if (exp - 2.0).abs() > 1e-5 { return None; }
-    let (add_eps, eps) = c.binary_scalar("Add", c.unary_attr_ints("ReduceMean", pow, "axes", &[-1])?)?;
-    let (mul, gamma) = c.binary_init_f32("Mul", c.binary("Div", sub, c.unary("Sqrt", add_eps)?)?, d)?;
-    let (out, beta) = c.binary_init_f32("Add", mul, d)?;
+    let (add_eps, eps) = c.binary_scalar("Add", match_reduce_mean_last(c, pow)?, 3)?;
+    let (mul, gamma) = c.binary_init_f32("Mul", c.binary("Div", sub, c.unary("Sqrt", add_eps)?)?, Broadcast::LastAxis { rank: 3, len: d })?;
+    let (out, beta) = c.binary_init_f32("Add", mul, Broadcast::LastAxis { rank: 3, len: d })?;
     Some((LayerNorm { gamma: AlignedBuf::from_slice(gamma), beta: AlignedBuf::from_slice(beta), eps }, out))
 }
 
 #[inline(never)]
 fn match_slice<'a>(c: &Cursor<'a>, inp: &str, start: i64, end: i64) -> Option<&'a str> {
     let s = c.next_op("Slice")?;
-    (s.inputs.len() >= 4 && s.inputs[0] == inp && c.init_i64(s.inputs[1])? == [start] && c.init_i64(s.inputs[2])? == [end]
-        && c.init_i64(s.inputs[3])? == [0] && (s.inputs.len() < 5 || c.init_i64(s.inputs[4])? == [1])).then_some(s.output)
+    (s.inputs.len() >= 4 && s.inputs[0] == inp && c.init_i64_1d(s.inputs[1])? == [start] && c.init_i64_1d(s.inputs[2])? == [end]
+        && c.init_i64_1d(s.inputs[3])? == [0] && (s.inputs.len() < 5 || c.init_i64_1d(s.inputs[4])? == [1])).then_some(s.output)
 }
 fn match_sq_slice<'a>(c: &Cursor<'a>, inp: &str, idx: i64) -> Option<&'a str> { c.unary_attr_ints("Squeeze", match_slice(c, inp, idx, idx + 1)?, "axes", &[0]) }
+
+#[inline(never)]
+fn match_reshape<'a>(c: &Cursor<'a>, inp: &str) -> Option<(&'a str, &'a str)> {
+    let n = c.next_op("Reshape").filter(|n| n.inputs.len() == 2 && n.inputs[0] == inp && n.attr_i("allowzero").unwrap_or(0) == 0)?;
+    Some((n.output, n.inputs[1]))
+}
 
 #[inline(never)]
 fn match_svtr_block<'a>(c: &Cursor<'a>, x: &str, dim: usize) -> Option<(SvtrBlock, &'a str)> {
     let (ln1, ln1_out) = match_layernorm(c, x, dim)?;
     let (qkv, qkv_out) = match_linear(c, ln1_out, dim, Some(3 * dim), None)?;
-    let rsh = c.next_op("Reshape").filter(|n| n.inputs[0] == qkv_out)?;
-    let &[0, -1, 3, nh, hd] = c.init_i64(rsh.inputs[1])? else { return None };
+    let (rsh_out_0, rsh_shape) = match_reshape(c, qkv_out)?;
+    let &[0, -1, 3, nh, hd] = c.init_i64_1d(rsh_shape)? else { return None };
     let (num_heads, head_dim) = (usize::try_from(nh).ok()?, usize::try_from(hd).ok()?);
     if num_heads.checked_mul(head_dim)? != dim { return None; }
-    let qkv_t = c.transpose(rsh.output, &[2, 0, 3, 1, 4])?;
+    let qkv_t = c.transpose(rsh_out_0, &[2, 0, 3, 1, 4])?;
     let q = match_sq_slice(c, qkv_t, 0)?;
-    let (q_mul, scale) = c.binary_scalar("Mul", q)?;
-    let (q_rsh, k, v) = (c.binary("Reshape", q_mul, c.unary("Shape", q)?)?, match_sq_slice(c, qkv_t, 1)?, match_sq_slice(c, qkv_t, 2)?);
+    let (q_mul, scale) = c.binary_scalar("Mul", q, 4)?;
+    let q_shape_node = c.unary("Shape", q)?;
+    let (q_rsh, q_shape) = match_reshape(c, q_mul)?;
+    if q_shape != q_shape_node { return None; }
+    let (k, v) = (match_sq_slice(c, qkv_t, 1)?, match_sq_slice(c, qkv_t, 2)?);
     let qk = c.binary("MatMul", q_rsh, c.transpose(k, &[0, 1, 3, 2])?)?;
     let av = c.binary("MatMul", c.unary_attr_i("Softmax", qk, "axis", 3)?, v)?;
-    let (rsh_out, shape_name) = c.binary_other("Reshape", c.transpose(av, &[0, 2, 1, 3])?, false)?;
-    if c.init_i64(shape_name)? != [0, -1, dim as i64] { return None; }
+    let (rsh_out, shape_name) = match_reshape(c, c.transpose(av, &[0, 2, 1, 3])?)?;
+    if c.init_i64_1d(shape_name)? != [0, -1, dim as i64] { return None; }
     let (proj, proj_out) = match_linear(c, rsh_out, dim, Some(dim), None)?;
     let res1 = c.comm("Add", x, proj_out)?;
     let (ln2, ln2_out) = match_layernorm(c, res1, dim)?;
@@ -222,7 +238,10 @@ fn match_backbone<'a>(c: &Cursor<'a>, mut cur: &'a str, mut cur_c: usize) -> Opt
     }
     if blocks.iter().filter(|b| b.sh == 2).count() != 2 { return None; }
     let ap = c.unary_node("AveragePool", cur)?;
-    if ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2]) || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] { return None; }
+    if ap.attr_ints("kernel_shape") != Some(&[3, 2]) || ap.attr_ints("strides") != Some(&[3, 2])
+        || ap.attr_ints("pads").unwrap_or(&[0; 4]) != [0; 4] || ap.attr_i("ceil_mode").unwrap_or(0) != 0
+        || ap.attr_s("auto_pad").unwrap_or("NOTSET") != "NOTSET"
+    { return None; }
     Some((blocks, ap.output, cur_c))
 }
 
@@ -245,8 +264,10 @@ fn match_small_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<
 
     let (seq_len, sl2) = (match_sq_slice(c, c.unary("Shape", local_add)?, 3)?, match_slice(c, c.unary("Shape", local_add)?, 0, 2)?);
     let cat_s = c.next_op("Concat")?;
-    if cat_s.inputs.len() != 2 || cat_s.inputs[0] != sl2 || cat_s.attr_i("axis")? != 0 || c.init_i64(cat_s.inputs[1])? != [-1] { return None; }
-    let tr = c.transpose(c.binary("Reshape", local_add, cat_s.output)?, &[0, 2, 1])?;
+    if cat_s.inputs.len() != 2 || cat_s.inputs[0] != sl2 || cat_s.attr_i("axis")? != 0 || c.init_i64_1d(cat_s.inputs[1])? != [-1] { return None; }
+    let (rsh_in, rsh_in_shape) = match_reshape(c, local_add)?;
+    if rsh_in_shape != cat_s.output { return None; }
+    let tr = c.transpose(rsh_in, &[0, 2, 1])?;
     let (svtr0, s0_out) = match_svtr_block(c, tr, svtr_dim)?;
     let (svtr1, s1_out) = match_svtr_block(c, s0_out, svtr_dim)?;
     let (final_ln, fln_out) = match_layernorm(c, s1_out, svtr_dim)?;
@@ -254,9 +275,11 @@ fn match_small_neck<'a>(c: &Cursor<'a>, pool_out: &str, cur_c: usize) -> Option<
     let usq = c.unary_attr_ints("Unsqueeze", seq_len, "axes", &[0])?;
     let cat_r = c.next_op("Concat")?;
     if cat_r.inputs.len() != 4 || cat_r.attr_i("axis")? != 0 || cat_r.inputs[2] != usq
-        || c.init_i64(cat_r.inputs[0])? != [0] || c.init_i64(cat_r.inputs[1])? != [1] || c.init_i64(cat_r.inputs[3])? != [svtr_dim as i64]
+        || c.init_i64_1d(cat_r.inputs[0])? != [0] || c.init_i64_1d(cat_r.inputs[1])? != [1] || c.init_i64_1d(cat_r.inputs[3])? != [svtr_dim as i64]
     { return None; }
-    let tr_b = c.transpose(c.binary("Reshape", fln_out, cat_r.output)?, &[0, 3, 1, 2])?;
+    let (rsh_back, rsh_back_shape) = match_reshape(c, fln_out)?;
+    if rsh_back_shape != cat_r.output { return None; }
+    let tr_b = c.transpose(rsh_back, &[0, 3, 1, 2])?;
     let tr_ctc = c.transpose(c.unary_attr_ints("Squeeze", c.comm("Add", tr_b, sc_silu)?, "axes", &[2])?, &[0, 2, 1])?;
     Some((RecNeck::SmallSvtr { shortcut, proj_in, local_dw, svtr: Box::new([svtr0, svtr1]), final_ln }, tr_ctc, svtr_dim))
 }
